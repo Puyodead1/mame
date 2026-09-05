@@ -49,7 +49,8 @@ public:
 	generalplus_gpm453x_game_state(const machine_config &mconfig, device_type type, const char *tag) :
 		driver_device(mconfig, type, tag),
 		m_maincpu(*this, "maincpu"),
-		m_screen(*this, "screen")
+		m_screen(*this, "screen"),
+		m_joy(*this, "JOY")
 	{ }
 
 	void gpm453x(machine_config &config) ATTR_COLD;
@@ -64,6 +65,7 @@ protected:
 
 	required_device<armm_cpu_device> m_maincpu;
 	required_device<screen_device> m_screen;
+	required_ioport m_joy;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
@@ -96,6 +98,10 @@ private:
 	void     spi_rtc_w(offs_t offset, uint8_t data);
 	uint32_t spi1_r(offs_t offset);
 	void     spi1_w(offs_t offset, uint32_t data);
+	void     rf_build_frame();
+	uint32_t extint_r();
+	void     extint_w(uint32_t data);
+	TIMER_CALLBACK_MEMBER(rf_packet_tick);
 	void nand_init(int blocksize, int blocksize_stripped);
 	void bootstrap();
 
@@ -148,10 +154,25 @@ private:
 	uint8_t  m_spi_ctrl = 0;
 	uint8_t  m_spi_status_reg = 0;
 
-	// SPI1 stub (0xC00A0000) — sensor init (3-byte transactions, full-duplex interleaved)
+	// SPI1 (0xC00A0000) — the RF joypad module.  Register-probe transactions
+	// during module init are 3 bytes, full-duplex interleaved.
 	uint8_t  m_spi1_cmd    = 0; // first TX byte (register | R/W bit)
 	int      m_spi1_tx_pos = 0; // TX write counter within transaction (0..2, resets at 3)
 	int      m_spi1_rx_pos = 0; // RX read counter within transaction (0..2, resets at 3)
+
+	// RF packet reader (sub_1AAE8): three back-to-back SPI transfers per poll —
+	// 0xB2 command byte, then one byte that returns the frame length, then that
+	// many bytes of frame.  m_rf_phase tracks position across the transfers.
+	uint8_t  m_rf_frame[13] = { };
+	bool     m_rf_active = false;
+	uint8_t  m_rf_pos    = 0; // index of the next byte the module will shift out
+
+	// External interrupt control (0xD0100020) for the RF module's data-ready
+	// line: bit 2 enables, bit 5 selects edge mode, bit 8 latches the request
+	// and is write-1-to-clear.  IRQ13_Handler tests bit 8, clears it, then
+	// calls the handler LibJoypad_RfControlTask registered.
+	uint32_t   m_extint_ctrl = 0;
+	emu_timer *m_rf_timer    = nullptr;
 	// PPU (0xD0500000-0xD0506FFF), from GPM4 SDK driver_l1/inc/drv_l1_sfr.h /
 	// gplib/ppu.  Control regs word-addressed 0xD0500000-0xD0500FFF; palette
 	// RAM (16 paged banks x 256 dword RGB555 entries), sprite RAM (1024 x 16
@@ -173,8 +194,12 @@ void generalplus_gpm453x_game_state::arm_map(address_map &map)
 	map(0x1FFE0020, 0x1FFE0023).rw(FUNC(generalplus_gpm453x_game_state::dma_trigger_r), FUNC(generalplus_gpm453x_game_state::dma_trigger_w));
 	map(0xC0000000, 0xCFFFFFFF).noprw(); // GPM4 peripherals (GPIO/Timer/UART/NAND/SPU/etc.)
 	// GPIO data 0xC0000060: bit7 = HDMI hot-plug detect (Base_Main init blinks
-	// forever until set), bit0 = NAND busy line (must read clear)
-	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x80; })).nopw();
+	// forever until set), bit0 = NAND busy line (must read clear), bit9 = RF
+	// module packet-ready (LibJoypad_RfControlTask's sub_1AAD8 gates every
+	// receive on it; with it clear the link state machine can never advance
+	// past its probe state).  The pad transmits continuously, so a packet is
+	// always available -- the guest task's own 10ms loop delay paces polling.
+	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x280; })).nopw();
 	// R_SYSMONI_CTRL bit 1 gates the resident firmware's debug-print path.
 	map(0xC0000140, 0xC0000143).lr32(NAME([]() { return 0x02; })).nopw();
 	map(0xC0020070, 0xC0020073).r(FUNC(generalplus_gpm453x_game_state::timer_counter_r)); // free-running timer counter
@@ -182,11 +207,12 @@ void generalplus_gpm453x_game_state::arm_map(address_map &map)
 	map(0xC0070000, 0xC0070027).rw(FUNC(generalplus_gpm453x_game_state::uart1_r), FUNC(generalplus_gpm453x_game_state::uart1_w)); // UART1
 	map(0xC0080000, 0xC0080027).rw(FUNC(generalplus_gpm453x_game_state::uart2_r), FUNC(generalplus_gpm453x_game_state::uart2_w)); // UART2
 	map(0xC0050000, 0xC005FFFF).rw(FUNC(generalplus_gpm453x_game_state::spi_rtc_r), FUNC(generalplus_gpm453x_game_state::spi_rtc_w)); // SPI RTC (EXT_RTC_BASE)
-	map(0xC00A0000, 0xC00AFFFF).rw(FUNC(generalplus_gpm453x_game_state::spi1_r), FUNC(generalplus_gpm453x_game_state::spi1_w)); // SPI1 — sensor init bus
+	map(0xC00A0000, 0xC00AFFFF).rw(FUNC(generalplus_gpm453x_game_state::spi1_r), FUNC(generalplus_gpm453x_game_state::spi1_w)); // SPI1 — RF joypad module
 	map(0xC00D0000, 0xC00DFFFF).r(FUNC(generalplus_gpm453x_game_state::adc_r)).nopw(); // ADC (MADC) — return done status so conversion polls exit
 	map(0xC0250000, 0xC0250FFF).rw(FUNC(generalplus_gpm453x_game_state::sd0_r), FUNC(generalplus_gpm453x_game_state::sd0_w));
 	map(0xC0260000, 0xC0260FFF).rw(FUNC(generalplus_gpm453x_game_state::sd1_r), FUNC(generalplus_gpm453x_game_state::sd1_w));
 	map(0xD0000000, 0xDFFFFFFF).noprw(); // GPM4 extended peripherals
+	map(0xD0100020, 0xD0100023).rw(FUNC(generalplus_gpm453x_game_state::extint_r), FUNC(generalplus_gpm453x_game_state::extint_w)); // external interrupt — RF data-ready
 	map(0xD0500000, 0xD0506FFF).rw(FUNC(generalplus_gpm453x_game_state::ppu_r), FUNC(generalplus_gpm453x_game_state::ppu_w)); // PPU: control regs, palette, sprite attribute RAM
 	map(0xD0900000, 0xD090000F).rw(FUNC(generalplus_gpm453x_game_state::nand_dma_r), FUNC(generalplus_gpm453x_game_state::nand_dma_w)); // NAND DMA engine
 	map(0xD0900140, 0xD090015F).rw(FUNC(generalplus_gpm453x_game_state::nand_r),     FUNC(generalplus_gpm453x_game_state::nand_w));     // NAND controller registers
@@ -235,6 +261,41 @@ void generalplus_gpm453x_game_state::spi_rtc_w(offs_t offset, uint8_t data)
 	}
 }
 
+// Build one RF button report.  Frame layout, taken from the runtime's reader
+// (sub_1AAE8) and validator (sub_1AB74):
+//
+//   [0]      frame length, must be 12
+//   [1..4]   pad address; latched on first contact and memcmp'd on every later
+//            frame, so any stable value works
+//   [5..7]   'a','2','z' magic
+//   [8]      frame type: 'p' button report, 'z' pairing request
+//   [9..10]  16-bit button word, little endian
+//   [11]     passed to sub_1CA50 (link quality / pad LED state)
+//   [12]     checksum: seed with the length, then for each of [1..11]
+//            sum = (sum ^ byte) + 1
+void generalplus_gpm453x_game_state::rf_build_frame()
+{
+	uint16_t const buttons = m_joy->read() & 0x1ff;
+
+	m_rf_frame[0]  = 12;
+	m_rf_frame[1]  = 0x4c; // pad address
+	m_rf_frame[2]  = 0x46;
+	m_rf_frame[3]  = 0x30;
+	m_rf_frame[4]  = 0x31;
+	m_rf_frame[5]  = 'a';
+	m_rf_frame[6]  = '2';
+	m_rf_frame[7]  = 'z';
+	m_rf_frame[8]  = 'p';
+	m_rf_frame[9]  = buttons & 0xff;
+	m_rf_frame[10] = (buttons >> 8) & 0xff;
+	m_rf_frame[11] = 0;
+
+	uint8_t sum = m_rf_frame[0];
+	for (int i = 1; i <= 11; i++)
+		sum = uint8_t((sum ^ m_rf_frame[i]) + 1);
+	m_rf_frame[12] = sum;
+}
+
 uint32_t generalplus_gpm453x_game_state::spi1_r(offs_t offset)
 {
 	if (offset == 3) // +0x0C status: bit 2 = RX-ready; always set so polls exit
@@ -242,7 +303,24 @@ uint32_t generalplus_gpm453x_game_state::spi1_r(offs_t offset)
 
 	if (offset == 4) // +0x10 RX data
 	{
-		// Interleaved order: TX0,RX0, TX1,RX1, TX2,RX2
+		// A poll started by 0xB2 shifts out one reply to the command byte
+		// itself, then the frame length, then the frame.
+		if (m_rf_active)
+		{
+			uint8_t resp;
+			if (m_rf_pos == 0)
+				resp = 0;                       // reply to the 0xB2 command byte, discarded
+			else if (m_rf_pos == 1)
+				resp = m_rf_frame[0];           // frame length
+			else
+				resp = m_rf_frame[m_rf_pos - 1];
+
+			if (++m_rf_pos > 13)
+				m_rf_active = false;
+			return resp;
+		}
+
+		// Register probe. Interleaved order: TX0,RX0, TX1,RX1, TX2,RX2
 		// RX0 = dummy (cmd byte being sent); RX1,RX2 = actual register data
 		uint8_t resp = 0x00;
 		if (m_spi1_rx_pos == 1)
@@ -267,11 +345,51 @@ void generalplus_gpm453x_game_state::spi1_w(offs_t offset, uint32_t data)
 {
 	if (offset == 2) // +0x08 TX data
 	{
+		if (!m_rf_active && (data & 0xff) == 0xb2)
+		{
+			// Sample the pad once per poll so every byte of the frame, the
+			// checksum included, describes the same instant.
+			rf_build_frame();
+			m_rf_active = true;
+			m_rf_pos    = 0;
+			return;
+		}
+		if (m_rf_active)
+			return; // the rest of the poll transmits padding
+
 		if (m_spi1_tx_pos == 0)
 			m_spi1_cmd = data & 0xff; // latch command/register byte
 		if (++m_spi1_tx_pos >= 3)
 			m_spi1_tx_pos = 0;
 	}
+}
+
+uint32_t generalplus_gpm453x_game_state::extint_r()
+{
+	return m_extint_ctrl;
+}
+
+void generalplus_gpm453x_game_state::extint_w(uint32_t data)
+{
+	// Writing bit 8 back clears the latched request; the other bits are plain
+	// control.  The runtime's handler clears it with a read-modify-write OR,
+	// so the value written carries the enable bits too.
+	uint32_t const pending = m_extint_ctrl & ~data & 0x100u;
+	m_extint_ctrl = (data & ~0x100u) | pending;
+	if (!pending)
+		m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 13, CLEAR_LINE);
+}
+
+// The pad transmits continuously; the module raises its data-ready line once
+// per received packet.  100Hz is the rate the runtime's link timeouts are
+// scaled for (it drops the link after 4000 of its own ticks without one).
+TIMER_CALLBACK_MEMBER(generalplus_gpm453x_game_state::rf_packet_tick)
+{
+	if (!BIT(m_extint_ctrl, 2)) // interrupt not enabled yet
+		return;
+
+	m_extint_ctrl |= 0x100;
+	m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 13, ASSERT_LINE);
 }
 
 // NAND controller registers (0xD0900140-0xD090015F, 32-bit dword offsets)
@@ -949,6 +1067,9 @@ void generalplus_gpm453x_game_state::machine_start()
 	// the runtime from NAND. The runtime is pre-loaded directly by bootstrap().
 	m_maincpu->set_vtor(0x00000000);
 	m_maincpu->set_fast_ram(0, 0x02000000, m_maincpu->space(AS_PROGRAM).get_write_ptr(0));
+
+	m_rf_timer = timer_alloc(FUNC(generalplus_gpm453x_game_state::rf_packet_tick), this);
+	m_rf_timer->adjust(attotime::from_hz(100), 0, attotime::from_hz(100));
 }
 
 void generalplus_gpm453x_game_state::machine_reset()
@@ -957,7 +1078,30 @@ void generalplus_gpm453x_game_state::machine_reset()
 	m_maincpu->reset(); // re-run device_reset so it picks up the bootstrapped vector table
 }
 
+// The pad sends a 16-bit button word in bytes 9/10 of each RF frame.  The
+// runtime keeps raw bit 0 by itself at 0x142588 and translates the rest into
+// the mask at 0x142730 that the application reads:
+//
+//   RF bit  0x002 0x004 0x008 0x010 0x020 0x040 0x080 0x100
+//   mask    0x20  0x08  0x40  0x10  0x01  0x02  0x04  0x80
+//
+// That table is read straight out of LibJoypad_RfControlTask and is exact.
+// Which physical control each *mask* bit stands for is not confirmed: the
+// assignment below assumes the usual layout of mask 0x01/0x02/0x04/0x08 as
+// up/down/left/right and 0x10..0x80 as the face buttons.  Check it against
+// hardware before trusting it.
 static INPUT_PORTS_START( gpm453x )
+	PORT_START("JOY")
+	PORT_BIT( 0x0001, IP_ACTIVE_HIGH, IPT_UNKNOWN )        // held separately at 0x142588
+	PORT_BIT( 0x0002, IP_ACTIVE_HIGH, IPT_BUTTON2 )        // mask 0x20
+	PORT_BIT( 0x0004, IP_ACTIVE_HIGH, IPT_JOYSTICK_RIGHT ) // mask 0x08
+	PORT_BIT( 0x0008, IP_ACTIVE_HIGH, IPT_BUTTON3 )        // mask 0x40
+	PORT_BIT( 0x0010, IP_ACTIVE_HIGH, IPT_BUTTON1 )        // mask 0x10
+	PORT_BIT( 0x0020, IP_ACTIVE_HIGH, IPT_JOYSTICK_UP )    // mask 0x01
+	PORT_BIT( 0x0040, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN )  // mask 0x02
+	PORT_BIT( 0x0080, IP_ACTIVE_HIGH, IPT_JOYSTICK_LEFT )  // mask 0x04
+	PORT_BIT( 0x0100, IP_ACTIVE_HIGH, IPT_START1 )         // mask 0x80
+	PORT_BIT( 0xfe00, IP_ACTIVE_HIGH, IPT_UNUSED )
 INPUT_PORTS_END
 
 void generalplus_gpm453x_game_state::bootstrap()

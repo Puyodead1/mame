@@ -1706,12 +1706,14 @@ void armm_cpu_device::execute_run()
 			break;
 
 		case 0x00003aa0:
-			if (gpm453x_mount_active && m_r[14] == 0x00002eb5 && m_r[2] == 0xffffffff)
+			if (m_r[14] == 0x00002eb5 && m_r[2] == 0xffffffff)
 			{
 				// Return pdFALSE so sub_20E8 (AXI DMA wait) fails and sub_273A8
 				// falls through to sub_31250 (CPU memcpy) which actually copies data.
 				// Returning pdTRUE here caused sub_20E8 to claim success without the
-				// AXI DMA hardware (noprw) ever transferring any bytes.
+				// AXI DMA hardware (noprw) ever transferring any bytes.  This wait can
+				// occur before the filesystem mount trap becomes active, notably while
+				// the RF task reads its manufacturing-data block.
 				m_r[0] = 0;
 				m_r[15] = m_r[14] & ~1u;
 				continue;
@@ -2833,12 +2835,18 @@ void armm_cpu_device::t32_branch_misc(uint32_t op)
         {
             int rd = (op >> 8) & 0xf;
             int sysm = op & 0xff;
+            uint32_t const apsr = m_xpsr & 0xf8000000U;
+            uint32_t const ipsr = m_xpsr & ARMM_PSR_ISR_MASK;
+            uint32_t const epsr = (m_xpsr & ARMM_PSR_T) | armm_pack_itstate(m_itstate);
             switch (sysm)
             {
-                case 0: m_r[rd] = m_xpsr & 0xf8000000; break;          // APSR
-                case 1: m_r[rd] = m_xpsr & 0x1ff; break;               // IPSR
-                case 2: m_r[rd] = m_xpsr & 0xf80001ff; break;          // EAPSR-ish
-                case 3: m_r[rd] = m_xpsr; break;                       // XPSR
+                case 0: m_r[rd] = apsr; break;                         // APSR
+                case 1: m_r[rd] = apsr | ipsr; break;                  // IAPSR
+                case 2: m_r[rd] = apsr | epsr; break;                  // EAPSR
+                case 3: m_r[rd] = apsr | ipsr | epsr; break;           // XPSR
+                case 5: m_r[rd] = ipsr; break;                         // IPSR
+                case 6: m_r[rd] = epsr; break;                         // EPSR
+                case 7: m_r[rd] = ipsr | epsr; break;                  // IEPSR
                 case 8: m_r[rd] = msp_active() ? m_r[13] : m_msp; break; // MSP
                 case 9: m_r[rd] = msp_active() ? m_psp : m_r[13]; break; // PSP
                 case 16: m_r[rd] = m_primask; break;
