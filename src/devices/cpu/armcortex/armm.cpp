@@ -369,6 +369,24 @@ void armm_cpu_device::execute_set_input(int inputnum, int state)
 //  EXCEPTION / INTERRUPT HANDLING
 //**************************************************************************
 
+// ITSTATE is architecturally part of xPSR: IT[1:0] in bits [26:25] and IT[7:2]
+// in bits [15:10].  It is held separately in m_itstate while executing, so it
+// has to be folded into the xPSR value pushed by exception entry and recovered
+// from the unstacked value on exception return.  Losing it means the remaining
+// instructions of an IT block run unconditionally after any interrupt taken
+// inside that block.
+static constexpr uint32_t ARMM_PSR_IT_MASK = 0x0600fc00U;
+
+static constexpr uint32_t armm_pack_itstate(uint8_t itstate)
+{
+	return ((uint32_t(itstate) & 0x03U) << 25) | ((uint32_t(itstate) >> 2) << 10);
+}
+
+static constexpr uint8_t armm_unpack_itstate(uint32_t xpsr)
+{
+	return uint8_t(((xpsr >> 25) & 0x03U) | (((xpsr >> 10) & 0x3fU) << 2));
+}
+
 void armm_cpu_device::exception_entry(int exc_num)
 {
     // Hardware stacking — push exception frame onto current SP (m_r[13])
@@ -387,7 +405,7 @@ void armm_cpu_device::exception_entry(int exc_num)
     write32(frame_sp + 16, m_r[12]);
     write32(frame_sp + 20, m_r[14]);       // LR saved
     write32(frame_sp + 24, m_r[15]);       // Return PC
-    write32(frame_sp + 28, m_xpsr | (pad ? 0x200 : 0));
+    write32(frame_sp + 28, m_xpsr | armm_pack_itstate(m_itstate) | (pad ? 0x200 : 0));
 
     // EXC_RETURN value in LR: 0xFFFFFFF9 = return to Thread, MSP
     // 0xFFFFFFFD = return to Thread, PSP
@@ -440,7 +458,7 @@ void armm_cpu_device::exception_return(uint32_t exc_return)
     // (return to Handler mode).
     int const returning_from = m_current_exception;
     int const restored_exception = stacked_xpsr & ARMM_PSR_ISR_MASK;
-    m_xpsr = (stacked_xpsr & ~0x200U) | ARMM_PSR_T;
+    m_xpsr = (stacked_xpsr & ~(0x200U | ARMM_PSR_IT_MASK)) | ARMM_PSR_T;
 
     uint32_t new_sp = frame_sp + 32 + ((stacked_xpsr & 0x200) ? 4 : 0);
 
@@ -461,7 +479,7 @@ void armm_cpu_device::exception_return(uint32_t exc_return)
     if (returning_from >= ARMM_EXC_IRQ0)
         m_irq_active &= ~(uint64_t(1) << (returning_from - ARMM_EXC_IRQ0));
     m_current_exception = restored_exception;
-    m_itstate = 0;
+    m_itstate = armm_unpack_itstate(stacked_xpsr);
 
     m_icount -= 10;
 }
