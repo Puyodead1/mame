@@ -202,6 +202,23 @@ if opt_tool(CPUS, "ARM7") then
 end
 
 --------------------------------------------------
+-- ARM Cortex-M series (ARMv7E-M / Thumb-2)
+--@src/devices/cpu/armcortex/armm.h,CPUS["ARMM"] = true
+--------------------------------------------------
+
+if CPUS["ARMM"] then
+	files {
+		MAME_DIR .. "src/devices/cpu/armcortex/armm.cpp",
+		MAME_DIR .. "src/devices/cpu/armcortex/armm.h",
+	}
+end
+
+if opt_tool(CPUS, "ARMM") then
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/armcortex/armmdasm.cpp")
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/armcortex/armmdasm.h")
+end
+
+--------------------------------------------------
 -- Advanced Digital Chips SE3208
 --@src/devices/cpu/se3208/se3208.h,CPUS["SE3208"] = true
 --------------------------------------------------

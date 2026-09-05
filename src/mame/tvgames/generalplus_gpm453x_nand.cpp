@@ -21,16 +21,27 @@
 
 #include "emu.h"
 
-#include "bus/generic/slot.h"
-#include "bus/generic/carts.h"
-#include "cpu/arm7/arm7.h"
+#include "cpu/armcortex/armm.h"
 
 #include "screen.h"
-#include "softlist_dev.h"
 #include "speaker.h"
 
 
 namespace {
+
+inline uint32_t ppu_mem_read32(const uint8_t *p)
+{
+	return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
+}
+
+inline void ppu_mem_write32(uint8_t *p, uint32_t data, uint32_t mem_mask)
+{
+	uint32_t v = (ppu_mem_read32(p) & ~mem_mask) | (data & mem_mask);
+	p[0] = uint8_t(v);
+	p[1] = uint8_t(v >> 8);
+	p[2] = uint8_t(v >> 16);
+	p[3] = uint8_t(v >> 24);
+}
 
 class generalplus_gpm453x_game_state : public driver_device
 {
@@ -43,55 +54,1032 @@ public:
 
 	void gpm453x(machine_config &config) ATTR_COLD;
 
+	void init_gpm453x();
+
 protected:
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
 
 	void arm_map(address_map &map) ATTR_COLD;
 
-	required_device<cpu_device> m_maincpu;
+	required_device<armm_cpu_device> m_maincpu;
 	required_device<screen_device> m_screen;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
 private:
+	uint32_t timer_counter_r();
+	void     debug_tx_w(uint8_t data);
+	uint32_t uart_r(unsigned channel, offs_t offset);
+	void     uart_w(unsigned channel, offs_t offset, uint32_t data, uint32_t mem_mask = ~0U);
+	uint32_t uart0_r(offs_t offset) { return uart_r(0, offset); }
+	void     uart0_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U) { uart_w(0, offset, data, mem_mask); }
+	uint32_t uart1_r(offs_t offset) { return uart_r(1, offset); }
+	void     uart1_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U) { uart_w(1, offset, data, mem_mask); }
+	uint32_t uart2_r(offs_t offset) { return uart_r(2, offset); }
+	void     uart2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U) { uart_w(2, offset, data, mem_mask); }
+	uint32_t adc_r(offs_t offset);
+	// PPU register window (0xD0500000-0xD0506FFF): control regs, palette RAM,
+	// sprite attribute RAM, extended sprite attribute RAM
+	uint32_t ppu_r(offs_t offset);
+	void     ppu_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U);
+	void     ppu_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void     ppu_composite();
+	void     ppu_display_size(int &width, int &height) const;
+	uint32_t sd_r(unsigned channel, offs_t offset);
+	void     sd_w(unsigned channel, offs_t offset, uint32_t data, uint32_t mem_mask = ~0U);
+	uint32_t sd0_r(offs_t offset) { return sd_r(0, offset); }
+	void     sd0_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U) { sd_w(0, offset, data, mem_mask); }
+	uint32_t sd1_r(offs_t offset) { return sd_r(1, offset); }
+	void     sd1_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0U) { sd_w(1, offset, data, mem_mask); }
+	uint8_t  spi_rtc_r(offs_t offset);
+	void     spi_rtc_w(offs_t offset, uint8_t data);
+	uint32_t spi1_r(offs_t offset);
+	void     spi1_w(offs_t offset, uint32_t data);
+	void nand_init(int blocksize, int blocksize_stripped);
+	void bootstrap();
 
+	// NAND controller registers (0xD0900140-0xD090015F)
+	uint32_t nand_r(offs_t offset);
+	void     nand_w(offs_t offset, uint32_t data);
+	// NAND DMA engine (0xD0900000-0xD090000F)
+	uint32_t nand_dma_r(offs_t offset);
+	void     nand_dma_w(offs_t offset, uint32_t data);
+	// System DMA descriptor registers (0x1FFE001C, 0x1FFE0020) — intercept to copy page data
+	uint32_t dma_len_r();
+	void     dma_len_w(uint32_t data);
+	uint32_t dma_trigger_r();
+	void     dma_trigger_w(uint32_t data);
+
+	std::vector<uint8_t> m_strippedrom;
+
+	// Raw NAND image (main + spare interleaved, 0x1100 bytes per page)
+	static constexpr uint32_t NAND_RAW_PAGE = 0x1100;
+	uint8_t *m_nandrom      = nullptr;
+	uint32_t m_nandrom_size = 0;
+	uint8_t  m_nand_id[6]   = { 0x98, 0xdc, 0x90, 0x26, 0x76, 0x16 }; // Toshiba TC58NVG2S0H
+
+	// NAND controller state
+	enum : uint8_t { NF_FIFO_NONE, NF_FIFO_ID, NF_FIFO_STATUS, NF_FIFO_DATA };
+	uint32_t m_nand_addrl   = 0;   // R_NF_ADDRL 0xD0900148 (column)
+	uint32_t m_nand_addrh   = 0;   // R_NF_ADDRH 0xD090014C (page/row)
+	uint32_t m_nand_page    = 0;   // page latched when a read is armed (CMD=0x30)
+	uint32_t m_nand_pos     = 0;   // current byte position within the raw page
+	uint8_t  m_nand_fifo    = NF_FIFO_NONE;
+	int      m_nand_id_pos  = 0;
+	bool     m_nand_armed   = false; // page data valid (like a real chip: only after 00h..30h)
+
+	// System (AXI) DMA descriptor at 0x1FFE001C/0x1FFE0020 (sub_18CC8) — used by
+	// the RF/joypad driver among others; we do not return any data
+	uint32_t m_dma_length   = 0;   // length word at 0x1FFE001C
+	uint32_t m_dma_trigger  = 0;   // destination | flags at 0x1FFE0020
+
+	// NAND DMA engine (0xD0900000-0xD090000F) — transfers page data to/from RAM
+	uint32_t m_nand_dma_ctrl = 0;
+	uint32_t m_nand_dma_dest = 0;
+	uint32_t m_nand_dma_size = 0;
+
+	// UART0/1/2 register files (data, RX status, control, baud, IRQ status,
+	// FIFO control, TX delay, and IRDA registers).
+	uint32_t m_uart_regs[3][10] = { };
+
+	// SPI RTC stub (EXT_RTC at 0xC0050000)
+	uint8_t  m_spi_cmd  = 0;
+	uint8_t  m_spi_ctrl = 0;
+	uint8_t  m_spi_status_reg = 0;
+
+	// SPI1 stub (0xC00A0000) — sensor init (3-byte transactions, full-duplex interleaved)
+	uint8_t  m_spi1_cmd    = 0; // first TX byte (register | R/W bit)
+	int      m_spi1_tx_pos = 0; // TX write counter within transaction (0..2, resets at 3)
+	int      m_spi1_rx_pos = 0; // RX read counter within transaction (0..2, resets at 3)
+	// PPU (0xD0500000-0xD0506FFF), from GPM4 SDK driver_l1/inc/drv_l1_sfr.h /
+	// gplib/ppu.  Control regs word-addressed 0xD0500000-0xD0500FFF; palette
+	// RAM (16 paged banks x 256 dword RGB555 entries), sprite RAM (1024 x 16
+	// bytes), extended sprite attribute RAM (1024 x 4 bytes) stored as byte
+	// arrays so DMA copies land on exact struct layout.
+	uint32_t m_ppu_regs[0x400] = { };
+	uint8_t  m_ppu_palette[0x4000] = { }; // 16 banks, 256 dword entries per bank
+	uint8_t  m_ppu_sprite_ram[0x4000] = { };
+	uint8_t  m_ppu_sprite_ext_ram[0x1000] = { };
+	uint32_t m_sd_regs[2][0x400] = { };
 };
 
 
 void generalplus_gpm453x_game_state::arm_map(address_map &map)
 {
-	map(0x00000000, 0x03ffffff).ram();
+	map(0x00000000, 0x01ffffff).ram(); // 32MB embedded DDR
+	// System DMA descriptor registers — intercept to copy page data when triggered
+	map(0x1FFE001C, 0x1FFE001F).rw(FUNC(generalplus_gpm453x_game_state::dma_len_r),     FUNC(generalplus_gpm453x_game_state::dma_len_w));
+	map(0x1FFE0020, 0x1FFE0023).rw(FUNC(generalplus_gpm453x_game_state::dma_trigger_r), FUNC(generalplus_gpm453x_game_state::dma_trigger_w));
+	map(0xC0000000, 0xCFFFFFFF).noprw(); // GPM4 peripherals (GPIO/Timer/UART/NAND/SPU/etc.)
+	// GPIO data 0xC0000060: bit7 = HDMI hot-plug detect (Base_Main init blinks
+	// forever until set), bit0 = NAND busy line (must read clear)
+	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x80; })).nopw();
+	// R_SYSMONI_CTRL bit 1 gates the resident firmware's debug-print path.
+	map(0xC0000140, 0xC0000143).lr32(NAME([]() { return 0x02; })).nopw();
+	map(0xC0020070, 0xC0020073).r(FUNC(generalplus_gpm453x_game_state::timer_counter_r)); // free-running timer counter
+	map(0xC0060000, 0xC0060027).rw(FUNC(generalplus_gpm453x_game_state::uart0_r), FUNC(generalplus_gpm453x_game_state::uart0_w)); // UART0
+	map(0xC0070000, 0xC0070027).rw(FUNC(generalplus_gpm453x_game_state::uart1_r), FUNC(generalplus_gpm453x_game_state::uart1_w)); // UART1
+	map(0xC0080000, 0xC0080027).rw(FUNC(generalplus_gpm453x_game_state::uart2_r), FUNC(generalplus_gpm453x_game_state::uart2_w)); // UART2
+	map(0xC0050000, 0xC005FFFF).rw(FUNC(generalplus_gpm453x_game_state::spi_rtc_r), FUNC(generalplus_gpm453x_game_state::spi_rtc_w)); // SPI RTC (EXT_RTC_BASE)
+	map(0xC00A0000, 0xC00AFFFF).rw(FUNC(generalplus_gpm453x_game_state::spi1_r), FUNC(generalplus_gpm453x_game_state::spi1_w)); // SPI1 — sensor init bus
+	map(0xC00D0000, 0xC00DFFFF).r(FUNC(generalplus_gpm453x_game_state::adc_r)).nopw(); // ADC (MADC) — return done status so conversion polls exit
+	map(0xC0250000, 0xC0250FFF).rw(FUNC(generalplus_gpm453x_game_state::sd0_r), FUNC(generalplus_gpm453x_game_state::sd0_w));
+	map(0xC0260000, 0xC0260FFF).rw(FUNC(generalplus_gpm453x_game_state::sd1_r), FUNC(generalplus_gpm453x_game_state::sd1_w));
+	map(0xD0000000, 0xDFFFFFFF).noprw(); // GPM4 extended peripherals
+	map(0xD0500000, 0xD0506FFF).rw(FUNC(generalplus_gpm453x_game_state::ppu_r), FUNC(generalplus_gpm453x_game_state::ppu_w)); // PPU: control regs, palette, sprite attribute RAM
+	map(0xD0900000, 0xD090000F).rw(FUNC(generalplus_gpm453x_game_state::nand_dma_r), FUNC(generalplus_gpm453x_game_state::nand_dma_w)); // NAND DMA engine
+	map(0xD0900140, 0xD090015F).rw(FUNC(generalplus_gpm453x_game_state::nand_r),     FUNC(generalplus_gpm453x_game_state::nand_w));     // NAND controller registers
+}
+
+uint8_t generalplus_gpm453x_game_state::spi_rtc_r(offs_t offset)
+{
+	switch (offset)
+	{
+		case 0x10: // status — always report ready (bit0=1) so polls never time out
+			return 1;
+
+		case 0x14: // RX data — return value based on last command
+			switch (m_spi_cmd)
+			{
+				case  2: return 0x15; // device ID — firmware requires exactly 0x15
+				case 48: return 0x00; // seconds  (BCD 00)
+				case 49: return 0x00; // minutes  (BCD 00)
+				case 50: return 0x01; // hours    (BCD 01)
+				case 51: return 0x01; // days     (BCD 01)
+				case 52: return 0x01; // months   (BCD 01)
+				case 53: return 0x00; // years    (BCD 00)
+				case 80: return m_spi_status_reg; // alarm/status register
+				default: return 0x00;
+			}
+
+		case 0x0c: return m_spi_ctrl;
+		default:   return 0x00;
+	}
+}
+
+void generalplus_gpm453x_game_state::spi_rtc_w(offs_t offset, uint8_t data)
+{
+	switch (offset)
+	{
+		case 0x04: m_spi_cmd  = data; break; // command register
+		case 0x0c: m_spi_ctrl = data; break; // control — track so reads see correct value
+
+		// cmd 0x50 (80) = alarm/status register — firmware read-modify-writes it
+		case 0x08:
+			if (m_spi_cmd == 80)
+				m_spi_status_reg = data;
+			break;
+
+		default: break;
+	}
+}
+
+uint32_t generalplus_gpm453x_game_state::spi1_r(offs_t offset)
+{
+	if (offset == 3) // +0x0C status: bit 2 = RX-ready; always set so polls exit
+		return 0x4;
+
+	if (offset == 4) // +0x10 RX data
+	{
+		// Interleaved order: TX0,RX0, TX1,RX1, TX2,RX2
+		// RX0 = dummy (cmd byte being sent); RX1,RX2 = actual register data
+		uint8_t resp = 0x00;
+		if (m_spi1_rx_pos == 1)
+		{
+			if (m_spi1_cmd == 0xa1) resp = 0x3f; // reg 0x21 read → ID byte 0
+			if (m_spi1_cmd == 0x9b) resp = 0x13; // reg 0x1B read → ID byte 0
+		}
+		else if (m_spi1_rx_pos == 2)
+		{
+			if (m_spi1_cmd == 0xa1) resp = 0xc7; // reg 0x21 read → ID byte 1
+			// reg 0x1B byte 1 = 0x00 (default)
+		}
+		if (++m_spi1_rx_pos >= 3)
+			m_spi1_rx_pos = 0;
+		return resp;
+	}
+
+	return 0;
+}
+
+void generalplus_gpm453x_game_state::spi1_w(offs_t offset, uint32_t data)
+{
+	if (offset == 2) // +0x08 TX data
+	{
+		if (m_spi1_tx_pos == 0)
+			m_spi1_cmd = data & 0xff; // latch command/register byte
+		if (++m_spi1_tx_pos >= 3)
+			m_spi1_tx_pos = 0;
+	}
+}
+
+// NAND controller registers (0xD0900140-0xD090015F, 32-bit dword offsets)
+//   offset 0 → 0xD0900140 R_NF_CTRL:      read bit15=controller ready/done
+//   offset 1 → 0xD0900144 R_NF_CMD:       NAND opcode (0xFF/0x90/0x00/0x30/0xE0/0x70/...)
+//   offset 2 → 0xD0900148 R_NF_ADDRL:     column (byte offset within page)
+//   offset 3 → 0xD090014C R_NF_ADDRH:     page (row) number
+//   offset 4 → 0xD0900150 R_NF_DATA:      byte-by-byte FIFO read
+//   offset 5 → 0xD0900154 R_NF_ADDR_CTRL: address cycle count — ignored
+//
+// The firmware issues real NAND opcodes: 0xFF reset, 0x90 read-ID, 0x00+addr+0x30
+// page read (large-page protocol), 0xE0 random-data-output (column change), 0x70
+// status, 0x60/0xD0 erase, 0x80/0x10 program. Like a real large-page chip, a bare
+// CMD=0x00 does not deliver data — the boot-header scan relies on its 512-byte
+// small-page read attempts failing so that it falls through to the 0x30 protocol.
+uint32_t generalplus_gpm453x_game_state::nand_r(offs_t offset)
+{
+	switch (offset)
+	{
+		case 0: // R_NF_CTRL — bit 15 = ready; all operations complete instantly
+			return 0x8000u;
+
+		case 4: // R_NF_DATA — byte FIFO
+			switch (m_nand_fifo)
+			{
+				case NF_FIFO_ID:
+					return m_nand_id[m_nand_id_pos++ % 6];
+				case NF_FIFO_STATUS:
+					return 0xe0; // ready | cache ready | not write-protected, pass
+				case NF_FIFO_DATA:
+				{
+					uint32_t idx = m_nand_page * NAND_RAW_PAGE + m_nand_pos;
+					m_nand_pos++;
+					return (m_nand_armed && idx < m_nandrom_size) ? m_nandrom[idx] : 0xffu;
+				}
+				default:
+					return 0xff;
+			}
+
+		default: return 0;
+	}
+}
+
+void generalplus_gpm453x_game_state::nand_w(offs_t offset, uint32_t data)
+{
+	switch (offset)
+	{
+		case 1: // R_NF_CMD
+			switch (data & 0xff)
+			{
+				case 0xff: // reset
+					m_nand_armed = false;
+					m_nand_fifo  = NF_FIFO_NONE;
+					break;
+				case 0x90: // read ID
+					m_nand_fifo   = NF_FIFO_ID;
+					m_nand_id_pos = 0;
+					break;
+				case 0x70: // read status
+					m_nand_fifo = NF_FIFO_STATUS;
+					break;
+				case 0x00: // read setup (address latch only — no data until 0x30)
+					m_nand_armed = false;
+					m_nand_fifo  = NF_FIFO_NONE;
+					break;
+				case 0x30: // read confirm — arm page data at (ADDRH, ADDRL)
+					m_nand_armed = true;
+					m_nand_fifo  = NF_FIFO_DATA;
+					m_nand_page  = m_nand_addrh;
+					m_nand_pos   = m_nand_addrl & 0xffff;
+					osd_printf_info("NAND-CMD30 pc=%08x page=%05x pos=%04x\n",
+						m_maincpu->pc(), m_nand_page, m_nand_pos);
+					break;
+				case 0xe0: // random data output — change column within current page
+					m_nand_pos = m_nand_addrl & 0xffff;
+					break;
+				default: // erase/program/etc. — no write-back support
+					m_nand_armed = false;
+					m_nand_fifo  = NF_FIFO_NONE;
+					break;
+			}
+			break;
+		case 2: m_nand_addrl = data; break; // R_NF_ADDRL
+		case 3: m_nand_addrh = data; break; // R_NF_ADDRH
+		default: break; // R_NF_ADDR_CTRL and others: ignore
+	}
+}
+
+// NAND DMA engine (0xD0900000-0xD090000F) — transfers page data to/from RAM
+//   offset 0 → 0xD0900000 ctrl:  bit0=start/busy (self-clearing), bit1=direction
+//                                (0=NAND→RAM), bit2/bit3=IRQ enable/ack
+//   offset 1 → 0xD0900004 dest:  RAM address
+//   offset 2 → 0xD0900008 size:  byte count
+uint32_t generalplus_gpm453x_game_state::nand_dma_r(offs_t offset)
+{
+	switch (offset)
+	{
+		case 0: return m_nand_dma_ctrl & ~1u; // bit 0 clears when DMA completes
+		case 1: return m_nand_dma_dest;
+		case 2: return m_nand_dma_size;
+		default: return 0;
+	}
+}
+
+void generalplus_gpm453x_game_state::nand_dma_w(offs_t offset, uint32_t data)
+{
+	switch (offset)
+	{
+		case 0:
+			m_nand_dma_ctrl = data & ~1u; // DMA completes instantly
+			osd_printf_info("NAND-DMA-CTRL pc=%08x data=%08x page=%05x dest=%08x size=%04x\n",
+				m_maincpu->pc(), data, m_nand_page, m_nand_dma_dest, m_nand_dma_size);
+			// The completion signal is level-sensitive.  The firmware acknowledges
+			// it by writing bit 3 after entering the ISR.
+			if (data & 8)
+				m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 47, CLEAR_LINE);
+			if (data & 1)
+			{
+				if (!(data & 2)) // NAND→RAM
+				{
+					address_space &mem = m_maincpu->space(AS_PROGRAM);
+					uint32_t src = m_nand_page * NAND_RAW_PAGE + m_nand_pos;
+					static int dma_count = 0;
+					if (dma_count++ < 32)
+						osd_printf_info("NAND-DMA[%d] pc=%08x page=%05x pos=%04x dest=%08x size=%04x src_off=%08x first4=%02x%02x%02x%02x\n",
+							dma_count, m_maincpu->pc(), m_nand_page, m_nand_pos, m_nand_dma_dest, m_nand_dma_size, src,
+							(m_nand_armed && src+0 < m_nandrom_size) ? m_nandrom[src+0] : 0xff,
+							(m_nand_armed && src+1 < m_nandrom_size) ? m_nandrom[src+1] : 0xff,
+							(m_nand_armed && src+2 < m_nandrom_size) ? m_nandrom[src+2] : 0xff,
+							(m_nand_armed && src+3 < m_nandrom_size) ? m_nandrom[src+3] : 0xff);
+					for (uint32_t i = 0; i < m_nand_dma_size; i++)
+					{
+						uint8_t b = (m_nand_armed && src + i < m_nandrom_size) ? m_nandrom[src + i] : 0xffu;
+						mem.write_byte(m_nand_dma_dest + i, b);
+					}
+					m_nand_pos += m_nand_dma_size;
+				}
+				// completion interrupt (NVIC IRQ 47, enabled by the NAND HAL via
+				// ISER1 bit 15) — its ISR acks bit3 and gives the transfer semaphore
+				m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 47, ASSERT_LINE);
+			}
+			break;
+		case 1: m_nand_dma_dest = data; break;
+		case 2: m_nand_dma_size = data; break;
+		default: break;
+	}
+}
+
+// System (AXI) DMA descriptor at 0x1FFE001C/0x1FFE0020 (written by sub_18CC8)
+// sub_18CC8(dest_buf, length):
+//   [0x1FFE001C] = length        (m_dma_length)
+//   [0x1FFE0020] = dest | 0x80000001  (m_dma_trigger)
+// General-purpose async DMA used by the RF/joypad driver (and possibly others).
+// We complete the transfer without delivering any data — the RF receive buffer
+// stays empty, which the driver treats as "no packet".
+
+uint32_t generalplus_gpm453x_game_state::dma_len_r()     { return m_dma_length; }
+void     generalplus_gpm453x_game_state::dma_len_w(uint32_t data) { m_dma_length = data; }
+
+uint32_t generalplus_gpm453x_game_state::dma_trigger_r() { return m_dma_trigger; }
+void     generalplus_gpm453x_game_state::dma_trigger_w(uint32_t data)
+{
+	m_dma_trigger = data;
+}
+
+uint32_t generalplus_gpm453x_game_state::timer_counter_r()
+{
+	// 16-bit free-running counter; the runtime's delay routine waits for an
+	// 0x2ED-tick delta (with 16-bit wraparound), so tick at ~1MHz
+	return (uint32_t)m_maincpu->total_cycles() / 194 & 0xffff;
+}
+
+void generalplus_gpm453x_game_state::debug_tx_w(uint8_t data)
+{
+	osd_printf_info("%c", data);
+}
+
+uint32_t generalplus_gpm453x_game_state::uart_r(unsigned channel, offs_t offset)
+{
+	if (offset >= 10)
+		return 0;
+
+	// IRQ status: transmitter is empty and never full/busy; receiver is empty.
+	// The SDK's blocking output routine waits while TX_FULL (bit 5) is set.
+	if (offset == 4)
+		return 0x00000090;
+
+	return m_uart_regs[channel][offset];
+}
+
+void generalplus_gpm453x_game_state::uart_w(unsigned channel, offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	if (offset >= 10)
+		return;
+
+	COMBINE_DATA(&m_uart_regs[channel][offset]);
+	if (offset == 0 && (mem_mask & 0xff))
+		osd_printf_info("%c", data & 0xff);
+}
+
+uint32_t generalplus_gpm453x_game_state::adc_r(offs_t offset)
+{
+	// MADC_CTRL (+0x04): return all bits set so any "conversion done" poll exits immediately.
+	// DATA register (+0x08) and others: return a positive mid-scale value (12-bit ADC, ~half range).
+	// The outer caller checks result > 0 (signed); returning 0xFFFFFFFF (-1) caused an infinite retry.
+	if (offset == 1) // offset in dwords: dword 1 = byte offset 4 = MADC_CTRL
+		return 0xffffffff;
+	return 0x00000800; // positive mid-scale ADC reading
+}
+
+// PPU register/RAM window offsets, from GPM4 SDK driver_l1/inc/drv_l1_sfr.h
+// (word index relative to 0xD0500000, i.e. byte_offset / 4)
+static constexpr unsigned PPU_OFF_SPRITE_SEGMENT    = 0x088 / 4; // R_PPU_SPRITE_SEGMENT
+static constexpr unsigned PPU_OFF_SPRITE_CTRL       = 0x108 / 4; // R_PPU_SPRITE_CTRL
+static constexpr unsigned PPU_OFF_PALETTE_CTRL      = 0x0E8 / 4; // CPU palette page select in bits 2-3
+static constexpr unsigned PPU_OFF_SPRITE_DMA_SOURCE = 0x1C0 / 4; // R_PPU_SPRITE_DMA_SOURCE
+static constexpr unsigned PPU_OFF_SPRITE_DMA_TARGET = 0x1C4 / 4; // R_PPU_SPRITE_DMA_TARGET
+static constexpr unsigned PPU_OFF_SPRITE_DMA_NUMBER = 0x1C8 / 4; // R_PPU_SPRITE_DMA_NUMBER
+static constexpr unsigned PPU_OFF_FBO_ADDR          = 0x1E8 / 4; // R_PPU_FBO_ADDR
+static constexpr unsigned PPU_OFF_FB_GO             = 0x1F0 / 4; // R_PPU_FB_GO
+static constexpr unsigned PPU_OFF_FREE_SIZE         = 0x36C / 4; // R_FREE_SIZE
+
+uint32_t generalplus_gpm453x_game_state::ppu_r(offs_t offset)
+{
+	uint32_t const byte_addr = offset * 4;
+	if (byte_addr < 0x1000)
+		return m_ppu_regs[offset];
+	if (byte_addr < 0x2000)
+		return ppu_mem_read32(&m_ppu_palette[((m_ppu_regs[PPU_OFF_PALETTE_CTRL] & 0xc) << 10) + byte_addr - 0x1000]);
+	if (byte_addr < 0x6000)
+		return ppu_mem_read32(&m_ppu_sprite_ram[byte_addr - 0x2000]);
+	return ppu_mem_read32(&m_ppu_sprite_ext_ram[byte_addr - 0x6000]);
+}
+
+void generalplus_gpm453x_game_state::ppu_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	uint32_t const byte_addr = offset * 4;
+	if (byte_addr < 0x1000)
+		ppu_reg_w(offset, data, mem_mask);
+	else if (byte_addr < 0x2000)
+		ppu_mem_write32(&m_ppu_palette[((m_ppu_regs[PPU_OFF_PALETTE_CTRL] & 0xc) << 10) + byte_addr - 0x1000], data, mem_mask);
+	else if (byte_addr < 0x6000)
+		ppu_mem_write32(&m_ppu_sprite_ram[byte_addr - 0x2000], data, mem_mask);
+	else
+		ppu_mem_write32(&m_ppu_sprite_ext_ram[byte_addr - 0x6000], data, mem_mask);
+}
+
+void generalplus_gpm453x_game_state::ppu_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	COMBINE_DATA(&m_ppu_regs[offset]);
+
+	if (offset == PPU_OFF_SPRITE_DMA_NUMBER)
+	{
+		// The shared PPU DMA targets internal RAM offsets.  The vendor SDK
+		// writes offsets, while LeapLand writes full 0xd050xxxx addresses.
+		// NUMBER encodes dword_count - 1 (0xfff copies all 1024 sprites).
+		uint32_t const src = m_ppu_regs[PPU_OFF_SPRITE_DMA_SOURCE];
+		uint32_t const dst = 0xd0500000 | (m_ppu_regs[PPU_OFF_SPRITE_DMA_TARGET] & 0x7fff);
+		uint32_t const count_reg = m_ppu_regs[PPU_OFF_SPRITE_DMA_NUMBER];
+		uint32_t const count = ((count_reg & 0xfff) + 1) * 4;
+		address_space &mem = m_maincpu->space(AS_PROGRAM);
+		for (uint32_t i = 0; i < count && dst + i < 0xd0507000; i++)
+			mem.write_byte(dst + i, mem.read_byte(src + i));
+		m_ppu_regs[PPU_OFF_SPRITE_DMA_NUMBER] = 0;
+		static unsigned dma_log = 0;
+		if (dma_log++ < 50)
+			osd_printf_info("PPU-SPRITE-DMA pc=%08x src=%08x dst=%08x count_reg=%u bytes=%u\n",
+				m_maincpu->pc(), src, dst, count_reg, count);
+	}
+	else if (offset == PPU_OFF_FB_GO)
+	{
+		if (data & 1)
+			ppu_composite();
+	}
+	else
+	{
+		// Log each register offset only once - firmware does byte-wise
+		// memset-style clears of large regions (e.g. the sprite DMA scratch
+		// buffer at reg 0x800+) that would otherwise emit thousands of
+		// near-identical osd_printf_info calls and tank emulation speed.
+		static bool seen[0x400] = { };
+		if (!seen[offset])
+		{
+			seen[offset] = true;
+			osd_printf_info("PPU-REG pc=%08x reg=%03x data=%08x mask=%08x\n",
+				m_maincpu->pc(), unsigned(offset * 4), data, mem_mask);
+		}
+	}
+}
+
+// PPU packed YUV names describe the dword from MSB to LSB.  Type 0
+// (VYUY) therefore has Y0,U,Y1,V byte order in little-endian DDR.
+static rgb_t ppu_rgb565(uint16_t pixel)
+{
+	return rgb_t(pal5bit(pixel >> 11), pal6bit(pixel >> 5), pal5bit(pixel));
+}
+
+static rgb_t ppu_rgb555(uint16_t pixel)
+{
+	return rgb_t(pal5bit(pixel >> 10), pal5bit(pixel >> 5), pal5bit(pixel));
+}
+
+static uint16_t ppu_pack_rgb565(rgb_t pixel)
+{
+	return ((pixel.r() >> 3) << 11) | ((pixel.g() >> 2) << 5) | (pixel.b() >> 3);
+}
+
+static rgb_t ppu_yuv_pixel(uint32_t pair, unsigned pixel, unsigned type)
+{
+	unsigned const ybyte = ((type & 1) ? 1 : 0) + pixel * 2;
+	unsigned const ubyte = ((type & 1) ? 0 : 1) ^ ((type & 2) ? 2 : 0);
+	int const y = uint8_t(pair >> (ybyte * 8));
+	int const u = uint8_t(pair >> (ubyte * 8)) - 128;
+	int const v = uint8_t(pair >> ((ubyte ^ 2) * 8)) - 128;
+	// Full-range YCbCr: the runtime clears DDR with Y=0, U=V=128.
+	return rgb_t(std::clamp(y + ((359 * v + 128) >> 8), 0, 255),
+		std::clamp(y - ((88 * u + 183 * v + 128) >> 8), 0, 255),
+		std::clamp(y + ((454 * u + 128) >> 8), 0, 255));
+}
+
+static uint32_t ppu_pack_yuv(rgb_t p0, rgb_t p1, unsigned type)
+{
+	int const y0 = (77 * p0.r() + 150 * p0.g() + 29 * p0.b() + 128) >> 8;
+	int const y1 = (77 * p1.r() + 150 * p1.g() + 29 * p1.b() + 128) >> 8;
+	int const r = int(p0.r()) + p1.r();
+	int const g = int(p0.g()) + p1.g();
+	int const b = int(p0.b()) + p1.b();
+	int const u = std::clamp(128 + ((-43 * r - 85 * g + 128 * b + 256) >> 9), 0, 255);
+	int const v = std::clamp(128 + ((128 * r - 107 * g - 21 * b + 256) >> 9), 0, 255);
+	unsigned const ybyte = (type & 1) ? 1 : 0;
+	unsigned const ubyte = ((type & 1) ? 0 : 1) ^ ((type & 2) ? 2 : 0);
+	return (uint32_t(y0) << (ybyte * 8)) | (uint32_t(y1) << ((ybyte + 2) * 8)) |
+		(uint32_t(u) << (ubyte * 8)) | (uint32_t(v) << ((ubyte ^ 2) * 8));
+}
+
+// Sprite-only compositor.  Rotation/zoom, window clipping, TEXT planes and
+// special color modes remain incomplete.  RGBA sprites blend in RGB before
+// conversion to the native RGB565 or packed YUV framebuffer format.
+// R_FREE_SIZE (0xd050036c) holds the active output geometry.  The vendor SDK's
+// set_ppu_free_control() packs it as (INTL << 31) | (H_size << 16) | V_size, and
+// its 320x240 panel demo writes 0x014000f0.  LeapLand writes 0x02d00195, i.e.
+// 720x405, which R_PPU_WINDOW0_X/Y (720 and 405) agree with.  The runtime pads
+// the allocation to 408 rows - the three buffer pointers at 0x13d6a0 are 587520
+// bytes (720*408*2) apart - but only the 405 active rows are displayed.
+void generalplus_gpm453x_game_state::ppu_display_size(int &width, int &height) const
+{
+	uint32_t const free_size = m_ppu_regs[PPU_OFF_FREE_SIZE];
+	width  = (free_size >> 16) & 0x7ff;
+	height = free_size & 0x7ff;
+	if (width <= 0 || height <= 0 || width * height * 2 > 0x02000000)
+	{
+		width = 720;
+		height = 405;
+	}
+}
+
+void generalplus_gpm453x_game_state::ppu_composite()
+{
+	uint32_t const sprite_ctrl = m_ppu_regs[PPU_OFF_SPRITE_CTRL];
+	if (!(sprite_ctrl & 1)) // SP_EN
+		return;
+
+	bool const direct_mode = (sprite_ctrl & (1u << 4)) != 0; // SP_DIRECT
+	bool const far_mode = (sprite_ctrl & (1u << 18)) != 0; // SP_FAR_EN: 16-byte address units
+	bool const p1024 = (m_ppu_regs[PPU_OFF_PALETTE_CTRL] & 0x10) != 0;
+	unsigned const number_field = (sprite_ctrl >> 8) & 0xff; // SP_NUMBER
+	unsigned const sprite_count = (number_field == 0) ? 1024 : number_field * 4;
+
+	uint32_t const segment = m_ppu_regs[PPU_OFF_SPRITE_SEGMENT];
+	uint32_t const fbo_addr = m_ppu_regs[PPU_OFF_FBO_ADDR];
+	int fb_width, fb_height;
+	ppu_display_size(fb_width, fb_height);
+	if (!fbo_addr || fbo_addr > 0x02000000 - fb_width * fb_height * 2)
+		return;
+
+	// Centre-origin mode (SP_COORDINATE == 0).  The horizontal origin sits one
+	// pixel left of the active-area centre: LeapLand's tiled background is eleven
+	// 64-wide columns plus a 16-wide remainder column, spanning sprite X
+	// [-359, +361], and that must map onto framebuffer X [0, 720), so sprite X 0
+	// lands on column 359.  Using fb_width/2 instead leaves the single uncovered
+	// black column that used to show down the left edge.
+	//
+	// The vertical origin is NOT the matching fb_height/2 - 1.  The same
+	// background is six 64-tall rows plus a 32-tall remainder row, spanning sprite
+	// Y [-155, +261] - 416 rows for a 405-row display - and only covers the screen
+	// when sprite Y 0 lands on line 261.  fb_height/2 was what left a 49-row black
+	// band along the bottom.  This constant is empirical; the hardware rule behind
+	// it is still unknown, so it is not yet derived from a register.
+	int const sprite_origin_x = fb_width / 2 - 1;
+	int const sprite_origin_y = 261;
+
+	address_space &mem = m_maincpu->space(AS_PROGRAM);
+
+	uint32_t const enable = m_ppu_regs[0x1fc / 4];
+	bool const yuv_output = (enable & 0x500) == 0x500;
+	unsigned const yuv_type = (enable >> 20) & 3;
+	std::vector<rgb_t> framebuffer(fb_width * fb_height);
+	for (unsigned n = 0; n < framebuffer.size(); n += 2)
+	{
+		uint32_t const pair = mem.read_dword(fbo_addr + n * 2);
+		framebuffer[n] = yuv_output ? ppu_yuv_pixel(pair, 0, yuv_type) : ppu_rgb565(pair);
+		framebuffer[n + 1] = yuv_output ? ppu_yuv_pixel(pair, 1, yuv_type) : ppu_rgb565(pair >> 16);
+	}
+
+	unsigned active_sprites = 0;
+	unsigned pixels_written = 0;
+
+	for (unsigned i = 0; i < sprite_count && i < 1024; i++)
+	{
+		// Sprite RAM is fixed; palette/text DMA must not redirect this table.
+		uint32_t const entry_addr = 0xd0502000U + i * 16;
+		uint16_t const charnum_lo = mem.read_word(entry_addr + 0);
+		uint16_t const posx_raw   = mem.read_word(entry_addr + 2);
+		uint16_t const posy_raw   = mem.read_word(entry_addr + 4);
+		uint16_t const attr0      = mem.read_word(entry_addr + 6);
+		uint16_t const attr1      = mem.read_word(entry_addr + 8);
+
+		uint16_t const ext = mem.read_word(0xd0506000 + i * 4 + 2);
+		uint32_t const charnum = charnum_lo | (direct_mode ? (uint32_t(attr1 & (p1024 ? 0x7f : 0xff)) << 16) : 0);
+		int posx = util::sext(posx_raw, 10);
+		int posy = util::sext(posy_raw, 10);
+
+		if (charnum == 0 && posx == 0 && posy == 0)
+			continue; // unused sprite slot
+
+		active_sprites++;
+
+		unsigned const color_depth = attr0 & 0x3;        // B_SPN_COLOR
+		unsigned const flip        = (attr0 >> 2) & 0x3;  // B_SPN_FLIP: bit0=h, bit1=v
+		unsigned const hs          = (attr0 >> 4) & 0x3;  // B_SPN_HS
+		unsigned const vs          = (attr0 >> 6) & 0x3;  // B_SPN_VS
+		unsigned const palette_sel = (attr0 >> 8) & 0xf;  // B_SPN_PALETTE
+		bool const pb_high         = (attr0 & (1u << 15)) != 0; // B_SPN_PB_HIGH
+		bool const pb_low          = (attr1 & (1u << 7)) != 0;  // B_SPN_PB_LOW
+
+		bool const large = (sprite_ctrl & (1u << 20)) && (ext & 4);
+		int const width  = (large ? 32 : 8) << hs;
+		int const height = (large ? 32 : 8) << vs;
+		if (!(sprite_ctrl & 2)) // centre origin, positive Y points upwards
+		{
+			posx += sprite_origin_x - width / 2;
+			posy = sprite_origin_y - posy - height / 2;
+		}
+
+		// Reverse gplib_ppu_sprite_attribute_charnum_calculate(): recover the
+		// pixel data address the firmware encoded into charnum.
+		uint32_t pixel_addr;
+		bool const depth16 = color_depth == 3 && (attr0 & 0x100);
+		bool const rgba = depth16 && palette_sel == 5 && (m_ppu_regs[0x1f8 / 4] & 8);
+		if (direct_mode)
+		{
+			// LeapLand's PPU_setSpritePatternAddrOffset (runtime 0xa544)
+			// subtracts SEGMENT and shifts by four with SP_FAR_EN enabled.
+			pixel_addr = segment + (charnum << (far_mode ? 4 : 1));
+		}
+		else
+		{
+			int shift_cnt = 3 + hs + 3 + vs;
+			uint32_t adj_charnum = charnum;
+			switch (color_depth)
+			{
+				case 0: shift_cnt -= 2; break; // 2bpp
+				case 1: shift_cnt -= 1; break; // 4bpp
+				case 2: adj_charnum = charnum + charnum / 3; break; // 6bpp (approx inverse of char_num -= char_num>>2)
+				case 3:
+					if (attr0 & 0x100) // palette-field bit0, per SDK: selects 16bpp direct color
+						shift_cnt += 1;
+					break; // else 8bpp
+			}
+			pixel_addr = segment + (adj_charnum << shift_cnt);
+		}
+
+		unsigned const bank = p1024 ? ((unsigned(pb_high) << 1) | unsigned(pb_low) | ((ext >> 8) & 3) << 2) : 0;
+		uint32_t const palette_bank_base = bank * 0x400;
+
+		bool const hflip = (flip & 1) != 0;
+		bool const vflip = (flip & 2) != 0;
+
+		for (int y = 0; y < height; y++)
+		{
+			int const dst_y = posy + y;
+			if (dst_y < 0 || dst_y >= fb_height)
+				continue;
+			int const src_y = vflip ? (height - 1 - y) : y;
+
+			for (int x = 0; x < width; x++)
+			{
+				int const dst_x = posx + x;
+				if (dst_x < 0 || dst_x >= fb_width)
+					continue;
+				int const src_x = hflip ? (width - 1 - x) : x;
+				uint32_t const pixel_index = src_y * width + src_x;
+
+				rgb_t pixel;
+				unsigned alpha = 255;
+				if (rgba)
+				{
+					// RRGGBBAA dwords (AA,BB,GG,RR bytes in DDR).
+					uint32_t const color = mem.read_dword(pixel_addr + pixel_index * 4);
+					alpha = color & 0xff;
+					if (!alpha)
+						continue;
+					pixel = rgb_t(color >> 24, color >> 16, color >> 8);
+				}
+				else if (depth16)
+				{
+					uint16_t const color = mem.read_word(pixel_addr + pixel_index * 2);
+					uint32_t const transparent = m_ppu_regs[0x1f4 / 4];
+					if ((transparent & (1u << 24)) && color == (transparent & 0xffff))
+						continue;
+					if (palette_sel == 1 && (color & 0x8000))
+						continue;
+					pixel = palette_sel == 1 ? ppu_rgb555(color) : ppu_rgb565(color);
+				}
+				else
+				{
+					unsigned color_index;
+					switch (color_depth)
+					{
+						case 0: // 2bpp
+						{
+							uint8_t const b = mem.read_byte(pixel_addr + pixel_index / 4);
+							color_index = (b >> ((pixel_index & 3) * 2)) & 0x3;
+							color_index |= palette_sel << 4;
+							break;
+						}
+						case 1: // 4bpp
+						{
+							uint8_t const b = mem.read_byte(pixel_addr + pixel_index / 2);
+							color_index = (pixel_index & 1) ? (b >> 4) : (b & 0xf);
+							color_index |= palette_sel << 4;
+							break;
+						}
+						case 2: // 6bpp
+						{
+							uint32_t const bit_off = pixel_index * 6;
+							uint32_t const byte_off = bit_off / 8;
+							uint16_t const w = mem.read_byte(pixel_addr + byte_off) | (mem.read_byte(pixel_addr + byte_off + 1) << 8);
+							color_index = (w >> (bit_off & 7)) & 0x3f;
+							break;
+						}
+						default: // 8bpp indexed
+							color_index = mem.read_byte(pixel_addr + pixel_index);
+							break;
+					}
+
+					// Palette entries occupy dwords; their low halfword is RGB555
+					// with bit 15 marking transparency (including nonzero indices).
+					uint32_t const pal_off = (palette_bank_base + color_index * 4) & 0x3fff;
+					uint16_t const color = m_ppu_palette[pal_off] | (m_ppu_palette[pal_off + 1] << 8);
+					if (color & 0x8000)
+						continue;
+					pixel = ppu_rgb555(color);
+				}
+
+				rgb_t &dest = framebuffer[dst_y * fb_width + dst_x];
+				if (alpha == 255)
+					dest = pixel;
+				else
+					dest = rgb_t((pixel.r() * alpha + dest.r() * (255 - alpha) + 127) / 255,
+						(pixel.g() * alpha + dest.g() * (255 - alpha) + 127) / 255,
+						(pixel.b() * alpha + dest.b() * (255 - alpha) + 127) / 255);
+				pixels_written++;
+			}
+		}
+	}
+
+	for (unsigned n = 0; n < framebuffer.size(); n += 2)
+	{
+		uint32_t const pair = yuv_output ? ppu_pack_yuv(framebuffer[n], framebuffer[n + 1], yuv_type) :
+			ppu_pack_rgb565(framebuffer[n]) | (uint32_t(ppu_pack_rgb565(framebuffer[n + 1])) << 16);
+		mem.write_dword(fbo_addr + n * 2, pair);
+	}
+
+	static unsigned frame_log = 0;
+	if (frame_log < 8 || !(frame_log % 120))
+		osd_printf_info("PPU-COMPOSITE: frame=%u active_sprites=%u pixels_written=%u fbo_addr=%08x\n",
+			frame_log, active_sprites, pixels_written, fbo_addr);
+	frame_log++;
+
+}
+
+uint32_t generalplus_gpm453x_game_state::sd_r(unsigned channel, offs_t offset)
+{
+	uint32_t data = m_sd_regs[channel][offset & 0x3ff];
+	static unsigned log_count = 0;
+	if (log_count++ < 400)
+		osd_printf_info("SD%u-R pc=%08x reg=%03x data=%08x\n",
+			channel, m_maincpu->pc(), unsigned(offset * 4), data);
+	return data;
+}
+
+void generalplus_gpm453x_game_state::sd_w(unsigned channel, offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	uint32_t &reg = m_sd_regs[channel][offset & 0x3ff];
+	if ((offset & 0x3ff) == 5) // +0x14 interrupt/status: write-one-to-clear
+	{
+		reg &= ~(data & mem_mask);
+		if (!reg)
+			m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 52 + channel, CLEAR_LINE);
+	}
+	else
+		COMBINE_DATA(&reg);
+
+	if ((offset & 0x3ff) == 2) // +0x08 command: complete synchronously
+	{
+		unsigned const command = data & 0x3f;
+		m_sd_regs[channel][5] |= 0x40; // command-response complete
+		if (command == 6 || command == 17 || command == 18 || command == 24 || command == 25 || command == 51)
+			m_sd_regs[channel][5] |= 0x100; // data phase complete
+		switch (command)
+		{
+			case 8:  m_sd_regs[channel][4] = 0x000001aa; break; // SEND_IF_COND
+			case 3:  m_sd_regs[channel][4] = 0x12340500; break; // SEND_RELATIVE_ADDR
+			case 13: m_sd_regs[channel][4] = 0x00000900; break; // ready, TRANSFER state
+			case 55: m_sd_regs[channel][4] = 0x00000020; break; // APP_CMD accepted
+			case 41: m_sd_regs[channel][4] = 0xc0ff8000; break; // ACMD41: ready, high capacity
+			case 1:  m_sd_regs[channel][4] = 0xc0ff8000; break; // MMC SEND_OP_COND fallback
+			default: m_sd_regs[channel][4] = 0; break;
+		}
+		m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 52 + channel, ASSERT_LINE);
+	}
+	static unsigned log_count = 0;
+	if (log_count++ < 400)
+		osd_printf_info("SD%u-W pc=%08x reg=%03x data=%08x mask=%08x\n",
+			channel, m_maincpu->pc(), unsigned(offset * 4), data, mem_mask);
 }
 
 uint32_t generalplus_gpm453x_game_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
+	// The runtime allocates three 16-bit framebuffers at the pointers in 0x13d6a0,
+	// each padded to 408 rows.  PPU_switchFrameBuffer (0x7f84) copies the requested
+	// index at 0x13d664 to the current index at 0x13d608 and programs the
+	// corresponding pointer into the hardware PPU.  Scan out only the active area
+	// from R_FREE_SIZE (720x405 here); the padding rows are never displayed.
+	// Decode the configured native framebuffer format (LeapLand selects packed YUV)
+	// and scale to the HDMI dimensions.
+	static constexpr uint32_t framebuffer_table = 0x0013d6a0;
+	static constexpr uint32_t current_buffer_index = 0x0013d608;
+	int source_width, source_height;
+	ppu_display_size(source_width, source_height);
+
+	address_space &mem = m_maincpu->space(AS_PROGRAM);
+	uint32_t const index = mem.read_dword(current_buffer_index);
+	uint32_t const framebuffer = index < 3 ? mem.read_dword(framebuffer_table + index * 4) : 0;
+	if (!framebuffer || framebuffer > 0x02000000 - source_width * source_height * 2)
+	{
+		bitmap.fill(rgb_t::black(), cliprect);
+		return 0;
+	}
+
+	uint32_t const enable = m_ppu_regs[0x1fc / 4];
+	bool const yuv_output = (enable & 0x500) == 0x500;
+	unsigned const yuv_type = (enable >> 20) & 3;
+	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+	{
+		int const source_y = y * source_height / bitmap.height();
+		for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+		{
+			int const source_x = x * source_width / bitmap.width();
+			uint32_t const pixel_index = source_y * source_width + source_x;
+			if (yuv_output)
+				bitmap.pix(y, x) = ppu_yuv_pixel(mem.read_dword(framebuffer + (pixel_index & ~1u) * 2), pixel_index & 1, yuv_type);
+			else
+				bitmap.pix(y, x) = ppu_rgb565(mem.read_word(framebuffer + pixel_index * 2));
+		}
+	}
 	return 0;
 }
 
 void generalplus_gpm453x_game_state::machine_start()
 {
+	// VTOR=0: runtime vector table at 0x00000000 (MSP=0x01F00000, reset=0x0001E540)
+	// We skip the bootloader because it requires a working NAND controller to copy
+	// the runtime from NAND. The runtime is pre-loaded directly by bootstrap().
+	m_maincpu->set_vtor(0x00000000);
+	m_maincpu->set_fast_ram(0, 0x02000000, m_maincpu->space(AS_PROGRAM).get_write_ptr(0));
 }
 
 void generalplus_gpm453x_game_state::machine_reset()
 {
+	bootstrap();
+	m_maincpu->reset(); // re-run device_reset so it picks up the bootstrapped vector table
 }
 
 static INPUT_PORTS_START( gpm453x )
 INPUT_PORTS_END
 
+void generalplus_gpm453x_game_state::bootstrap()
+{
+	address_space &mem = m_maincpu->space(AS_PROGRAM);
+
+	// Load runtime directly to 0x00000000 (skipping bootloader — it needs NAND controller)
+	// APP partition 0 payload at 0x5C0200 in stripped NAND, 0x953 sectors * 512 = 0x12A600 bytes
+	const int runtime_src  = 0x5C0200;
+	const int runtime_size = 0x12A600;
+	if ((int)m_strippedrom.size() >= runtime_src + runtime_size)
+	{
+		for (int i = 0; i < runtime_size; i++)
+			mem.write_byte(i, m_strippedrom[runtime_src + i]);
+	}
+
+	// The FAT volume's FAPP.BIN is stored contiguously beginning at cluster
+	// 0x73ea.  It is linked at 0x00300000 (its absolute pointers extend through
+	// 0x004597xx), so preload it exactly where the resident file loader would.
+	// This lets bring-up continue while the still-incomplete NAND FTL/FAT path is
+	// being modelled; execution remains under control of the resident runtime.
+	const int fapp_src  = 0x7d90000;
+	const int fapp_dst  = 0x00300000;
+	const int fapp_size = 0x0015996c;
+	if ((int)m_strippedrom.size() >= fapp_src + fapp_size)
+	{
+		for (int i = 0; i < fapp_size; i++)
+			mem.write_byte(fapp_dst + i, m_strippedrom[fapp_src + i]);
+	}
+
+	// sub_2FBF8 (0x2FBF8) is the BCH-OK guard: returns MEMORY[0x2752B0].
+	// On real hardware the BCH engine writes 0xFF to 0x2752B8, sub_30B70 calls
+	// sub_2FC04(1) → MEMORY[0x2752B0]=1, and sub_2FBF8 returns 1 from then on.
+	// In MAME there is no BCH engine and no MMIO intercept exists between sub_30720's
+	// STRB (overwrites the BCH-result slot) and sub_3068C's LDRB.  The firmware's
+	// BSS-init also zeroes 0x2752B0 before sub_26294 runs, so pre-initialisation in
+	// machine_reset does not survive.  Instead, patch sub_2FBF8 in-place to always
+	// return 1: replace the LDRB R0,[R3] (18 78) with MOVS R0,#1 (01 20).
+	// Original: 2FBF8: 01 4B LDR R3,[PC,#4]   2FBFA: 18 78 LDRB R0,[R3]   2FBFC: 70 47 BX LR
+	// Patched:  2FBF8: 01 4B (dead, harmless)  2FBFA: 01 20 MOVS R0,#1     2FBFC: 70 47 BX LR
+	mem.write_byte(0x2FBFA, 0x01);
+	mem.write_byte(0x2FBFB, 0x20);
+
+	// The resident runtime enters its NAND lock at 0x2731c before the second
+	// filesystem initialisation.  Its statically-created semaphore is empty at
+	// that point, although no task owns the NAND, so Base_Main blocks forever in
+	// xQueueReceive and only the idle task remains runnable.  Until the semaphore
+	// construction semantics are modelled, make this uncontended lock acquisition
+	// succeed (MOVS r0,#0; BX lr).  NAND transfers remain serialized by Base_Main.
+	mem.write_byte(0x2731c, 0x00);
+	mem.write_byte(0x2731d, 0x20);
+	mem.write_byte(0x2731e, 0x70);
+	mem.write_byte(0x2731f, 0x47);
+
+}
+
 void generalplus_gpm453x_game_state::gpm453x(machine_config &config)
 {
-	ARM9(config, m_maincpu, 240'000'000); // unknown core / frequency, but ARM based
+	CORTEX_M4(config, m_maincpu, 193'500'000);
 	m_maincpu->set_addrmap(AS_PROGRAM, &generalplus_gpm453x_game_state::arm_map);
+	// SysTick external reference is a 32.768kHz clock: the runtime hardcodes
+	// LOAD=32 with CLKSOURCE=0, giving the standard ~1kHz FreeRTOS tick
+	m_maincpu->set_systick_ext_divider(193'500'000 / 32'768);
+	// The resident formatter at 0x31434 emits characters through a production
+	// null stub at 0x4BBC rather than touching a hardware UART.
+	m_maincpu->set_debug_tx_address(0x00004bbc);
+	m_maincpu->debug_tx_callback().set(FUNC(generalplus_gpm453x_game_state::debug_tx_w));
 
 	SCREEN(config, m_screen);
 	m_screen->set_refresh_hz(60);
-	m_screen->set_size(320, 262);
-	m_screen->set_visarea(0, 320-1, 0, 240-1);
+	m_screen->set_size(1280, 720);
+	m_screen->set_visarea(0, 1280-1, 0, 720-1);
 	m_screen->set_screen_update(FUNC(generalplus_gpm453x_game_state::screen_update));
 
 	SPEAKER(config, "speaker", 2).front();
+}
+
+void generalplus_gpm453x_game_state::nand_init(int blocksize, int blocksize_stripped)
+{
+	uint8_t* rom = memregion("nand")->base();
+	int size = memregion("nand")->bytes();
+
+	// NAND controller stub reads straight from the raw (main+spare) image
+	m_nandrom      = rom;
+	m_nandrom_size = size;
+	if (size <= 0x11000000) // 2Gbit part (leappawp): TC58NVG1S3H ID
+	{
+		m_nand_id[1] = 0xda;
+		m_nand_id[3] = 0x15;
+	}
+
+	int numblocks = size / blocksize;
+
+	m_strippedrom.resize(numblocks * blocksize_stripped);
+
+	for (int i = 0; i < numblocks; i++)
+	{
+		const int base = i * blocksize;
+		const int basestripped = i * blocksize_stripped;
+
+		for (int j = 0; j < blocksize_stripped; j++)
+		{
+			m_strippedrom[basestripped + j] = rom[base + j];
+		}
+	}
+
+	// debug to allow for easy use of unidasm.exe
+	if (1)
+	{
+		auto filename = "stripped_" + std::string(machine().system().name);
+		auto fp = fopen(filename.c_str(), "w+b");
+		if (fp)
+		{
+			fwrite(&m_strippedrom[0], blocksize_stripped * numblocks, 1, fp);
+			fclose(fp);
+		}
+	}
+}
+
+void generalplus_gpm453x_game_state::init_gpm453x()
+{
+	nand_init(0x1100, 0x1000); // 4096 data + 256 OOB per page; bootstrap runs on every reset
 }
 
 ROM_START( leapland )
@@ -106,5 +1094,5 @@ ROM_END
 
 } // anonymous namespace
 
-CONS( 2021, leapland, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, empty_init, "LeapFrog", "LeapLand Adventures (UK)",        MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
-CONS( 2021, leappawp, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, empty_init, "LeapFrog", "PAW Patrol: To the Rescue! (UK)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2021, leapland, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "LeapLand Adventures (UK)",        MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2021, leappawp, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "PAW Patrol: To the Rescue! (UK)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
