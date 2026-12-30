@@ -88,6 +88,10 @@ private:
 	void     ppu_reg_w(offs_t offset, uint32_t data, uint32_t mem_mask);
 	void     ppu_composite();
 	void     ppu_display_size(int &width, int &height) const;
+	uint8_t  ppu_ram_read8(uint32_t addr) const;
+	uint16_t ppu_ram_read16(uint32_t addr) const;
+	uint32_t ppu_ram_read32(uint32_t addr) const;
+	void     ppu_ram_write32(uint32_t addr, uint32_t data);
 	uint32_t sd_r(unsigned channel, offs_t offset);
 	void     sd_w(unsigned channel, offs_t offset, uint32_t data, uint32_t mem_mask = ~0U);
 	uint32_t sd0_r(offs_t offset) { return sd_r(0, offset); }
@@ -118,6 +122,7 @@ private:
 	void     dma_trigger_w(uint32_t data);
 
 	std::vector<uint8_t> m_strippedrom;
+	uint8_t *m_ram = nullptr;
 
 	// Raw NAND image (main + spare interleaved, 0x1100 bytes per page)
 	static constexpr uint32_t NAND_RAW_PAGE = 0x1100;
@@ -182,6 +187,15 @@ private:
 	uint8_t  m_ppu_palette[0x4000] = { }; // 16 banks, 256 dword entries per bank
 	uint8_t  m_ppu_sprite_ram[0x4000] = { };
 	uint8_t  m_ppu_sprite_ext_ram[0x1000] = { };
+	std::array<std::vector<rgb_t>, 3> m_ppu_rgb_cache;
+	std::array<std::vector<uint32_t>, 3> m_ppu_native_cache;
+	uint32_t m_ppu_rgb_cache_addr[3] = { };
+	unsigned m_ppu_rgb_cache_next = 0;
+	std::vector<unsigned> m_ppu_scale_x;
+	std::vector<unsigned> m_ppu_scale_y;
+	int m_ppu_scale_source_width = 0;
+	int m_ppu_scale_source_height = 0;
+	uint64_t m_ppu_last_render_frame = ~uint64_t(0);
 	uint32_t m_sd_regs[2][0x400] = { };
 };
 
@@ -667,7 +681,21 @@ void generalplus_gpm453x_game_state::ppu_reg_w(offs_t offset, uint32_t data, uin
 	else if (offset == PPU_OFF_FB_GO)
 	{
 		if (data & 1)
-			ppu_composite();
+		{
+			// The real PPU has finite render throughput.  Complete at most one YUV
+			// frame every two 60Hz scanouts; intervening GO writes arrive while it
+			// is busy and the display repeats the last completed frame.  The old
+			// instantaneous model rendered about 300 invisible frames/second.
+			bool const yuv_output = (m_ppu_regs[0x1fc / 4] & 0x500) == 0x500;
+			uint64_t const frame = m_screen->frame_number();
+			if (!yuv_output)
+				ppu_composite();
+			else if (m_ppu_last_render_frame == ~uint64_t(0) || frame - m_ppu_last_render_frame >= 2)
+			{
+				m_ppu_last_render_frame = frame;
+				ppu_composite();
+			}
+		}
 	}
 	else
 	{
@@ -702,7 +730,7 @@ static uint16_t ppu_pack_rgb565(rgb_t pixel)
 	return ((pixel.r() >> 3) << 11) | ((pixel.g() >> 2) << 5) | (pixel.b() >> 3);
 }
 
-static rgb_t ppu_yuv_pixel(uint32_t pair, unsigned pixel, unsigned type)
+static inline rgb_t ATTR_FORCE_INLINE ppu_yuv_pixel(uint32_t pair, unsigned pixel, unsigned type)
 {
 	unsigned const ybyte = ((type & 1) ? 1 : 0) + pixel * 2;
 	unsigned const ubyte = ((type & 1) ? 0 : 1) ^ ((type & 2) ? 2 : 0);
@@ -751,6 +779,41 @@ void generalplus_gpm453x_game_state::ppu_display_size(int &width, int &height) c
 	}
 }
 
+uint8_t generalplus_gpm453x_game_state::ppu_ram_read8(uint32_t addr) const
+{
+	return addr < 0x02000000 ? m_ram[addr] : m_maincpu->space(AS_PROGRAM).read_byte(addr);
+}
+
+uint16_t generalplus_gpm453x_game_state::ppu_ram_read16(uint32_t addr) const
+{
+	if (addr <= 0x02000000 - 2)
+	{
+		uint16_t value;
+		std::memcpy(&value, m_ram + addr, sizeof(value));
+		return value;
+	}
+	return m_maincpu->space(AS_PROGRAM).read_word(addr);
+}
+
+uint32_t generalplus_gpm453x_game_state::ppu_ram_read32(uint32_t addr) const
+{
+	if (addr <= 0x02000000 - 4)
+	{
+		uint32_t value;
+		std::memcpy(&value, m_ram + addr, sizeof(value));
+		return value;
+	}
+	return m_maincpu->space(AS_PROGRAM).read_dword(addr);
+}
+
+void generalplus_gpm453x_game_state::ppu_ram_write32(uint32_t addr, uint32_t data)
+{
+	if (addr <= 0x02000000 - 4)
+		std::memcpy(m_ram + addr, &data, sizeof(data));
+	else
+		m_maincpu->space(AS_PROGRAM).write_dword(addr, data);
+}
+
 void generalplus_gpm453x_game_state::ppu_composite()
 {
 	uint32_t const sprite_ctrl = m_ppu_regs[PPU_OFF_SPRITE_CTRL];
@@ -786,17 +849,35 @@ void generalplus_gpm453x_game_state::ppu_composite()
 	int const sprite_origin_x = fb_width / 2 - 1;
 	int const sprite_origin_y = 261;
 
-	address_space &mem = m_maincpu->space(AS_PROGRAM);
-
 	uint32_t const enable = m_ppu_regs[0x1fc / 4];
 	bool const yuv_output = (enable & 0x500) == 0x500;
 	unsigned const yuv_type = (enable >> 20) & 3;
-	std::vector<rgb_t> framebuffer(fb_width * fb_height);
-	for (unsigned n = 0; n < framebuffer.size(); n += 2)
+	unsigned cache_slot = 3;
+	for (unsigned slot = 0; slot < 3; slot++)
+		if (m_ppu_rgb_cache_addr[slot] == fbo_addr)
+		{
+			cache_slot = slot;
+			break;
+		}
+	bool const new_cache_slot = cache_slot == 3;
+	if (new_cache_slot)
 	{
-		uint32_t const pair = mem.read_dword(fbo_addr + n * 2);
-		framebuffer[n] = yuv_output ? ppu_yuv_pixel(pair, 0, yuv_type) : ppu_rgb565(pair);
-		framebuffer[n + 1] = yuv_output ? ppu_yuv_pixel(pair, 1, yuv_type) : ppu_rgb565(pair >> 16);
+		cache_slot = m_ppu_rgb_cache_next++ % 3;
+		m_ppu_rgb_cache_addr[cache_slot] = fbo_addr;
+	}
+	std::vector<rgb_t> &framebuffer = m_ppu_rgb_cache[cache_slot];
+	framebuffer.resize(fb_width * fb_height);
+	std::vector<uint32_t> &native_shadow = m_ppu_native_cache[cache_slot];
+	bool const framebuffer_unchanged = !new_cache_slot && native_shadow.size() * 2 == framebuffer.size() &&
+		!std::memcmp(m_ram + fbo_addr, native_shadow.data(), framebuffer.size() * 2);
+	if (!framebuffer_unchanged)
+	{
+		for (unsigned n = 0; n < framebuffer.size(); n += 2)
+		{
+			uint32_t const pair = ppu_ram_read32(fbo_addr + n * 2);
+			framebuffer[n] = yuv_output ? ppu_yuv_pixel(pair, 0, yuv_type) : ppu_rgb565(pair);
+			framebuffer[n + 1] = yuv_output ? ppu_yuv_pixel(pair, 1, yuv_type) : ppu_rgb565(pair >> 16);
+		}
 	}
 
 	unsigned active_sprites = 0;
@@ -805,14 +886,15 @@ void generalplus_gpm453x_game_state::ppu_composite()
 	for (unsigned i = 0; i < sprite_count && i < 1024; i++)
 	{
 		// Sprite RAM is fixed; palette/text DMA must not redirect this table.
-		uint32_t const entry_addr = 0xd0502000U + i * 16;
-		uint16_t const charnum_lo = mem.read_word(entry_addr + 0);
-		uint16_t const posx_raw   = mem.read_word(entry_addr + 2);
-		uint16_t const posy_raw   = mem.read_word(entry_addr + 4);
-		uint16_t const attr0      = mem.read_word(entry_addr + 6);
-		uint16_t const attr1      = mem.read_word(entry_addr + 8);
+		uint8_t const *const entry = &m_ppu_sprite_ram[i * 16];
+		uint16_t const charnum_lo = entry[0] | (entry[1] << 8);
+		uint16_t const posx_raw   = entry[2] | (entry[3] << 8);
+		uint16_t const posy_raw   = entry[4] | (entry[5] << 8);
+		uint16_t const attr0      = entry[6] | (entry[7] << 8);
+		uint16_t const attr1      = entry[8] | (entry[9] << 8);
 
-		uint16_t const ext = mem.read_word(0xd0506000 + i * 4 + 2);
+		uint8_t const *const ext_entry = &m_ppu_sprite_ext_ram[i * 4];
+		uint16_t const ext = ext_entry[2] | (ext_entry[3] << 8);
 		uint32_t const charnum = charnum_lo | (direct_mode ? (uint32_t(attr1 & (p1024 ? 0x7f : 0xff)) << 16) : 0);
 		int posx = util::sext(posx_raw, 10);
 		int posy = util::sext(posy_raw, 10);
@@ -893,7 +975,7 @@ void generalplus_gpm453x_game_state::ppu_composite()
 				if (rgba)
 				{
 					// RRGGBBAA dwords (AA,BB,GG,RR bytes in DDR).
-					uint32_t const color = mem.read_dword(pixel_addr + pixel_index * 4);
+					uint32_t const color = ppu_ram_read32(pixel_addr + pixel_index * 4);
 					alpha = color & 0xff;
 					if (!alpha)
 						continue;
@@ -901,7 +983,7 @@ void generalplus_gpm453x_game_state::ppu_composite()
 				}
 				else if (depth16)
 				{
-					uint16_t const color = mem.read_word(pixel_addr + pixel_index * 2);
+					uint16_t const color = ppu_ram_read16(pixel_addr + pixel_index * 2);
 					uint32_t const transparent = m_ppu_regs[0x1f4 / 4];
 					if ((transparent & (1u << 24)) && color == (transparent & 0xffff))
 						continue;
@@ -916,14 +998,14 @@ void generalplus_gpm453x_game_state::ppu_composite()
 					{
 						case 0: // 2bpp
 						{
-							uint8_t const b = mem.read_byte(pixel_addr + pixel_index / 4);
+							uint8_t const b = ppu_ram_read8(pixel_addr + pixel_index / 4);
 							color_index = (b >> ((pixel_index & 3) * 2)) & 0x3;
 							color_index |= palette_sel << 4;
 							break;
 						}
 						case 1: // 4bpp
 						{
-							uint8_t const b = mem.read_byte(pixel_addr + pixel_index / 2);
+							uint8_t const b = ppu_ram_read8(pixel_addr + pixel_index / 2);
 							color_index = (pixel_index & 1) ? (b >> 4) : (b & 0xf);
 							color_index |= palette_sel << 4;
 							break;
@@ -932,12 +1014,12 @@ void generalplus_gpm453x_game_state::ppu_composite()
 						{
 							uint32_t const bit_off = pixel_index * 6;
 							uint32_t const byte_off = bit_off / 8;
-							uint16_t const w = mem.read_byte(pixel_addr + byte_off) | (mem.read_byte(pixel_addr + byte_off + 1) << 8);
+							uint16_t const w = ppu_ram_read8(pixel_addr + byte_off) | (ppu_ram_read8(pixel_addr + byte_off + 1) << 8);
 							color_index = (w >> (bit_off & 7)) & 0x3f;
 							break;
 						}
 						default: // 8bpp indexed
-							color_index = mem.read_byte(pixel_addr + pixel_index);
+							color_index = ppu_ram_read8(pixel_addr + pixel_index);
 							break;
 					}
 
@@ -962,11 +1044,16 @@ void generalplus_gpm453x_game_state::ppu_composite()
 		}
 	}
 
+	native_shadow.resize(framebuffer.size() / 2);
 	for (unsigned n = 0; n < framebuffer.size(); n += 2)
 	{
 		uint32_t const pair = yuv_output ? ppu_pack_yuv(framebuffer[n], framebuffer[n + 1], yuv_type) :
 			ppu_pack_rgb565(framebuffer[n]) | (uint32_t(ppu_pack_rgb565(framebuffer[n + 1])) << 16);
-		mem.write_dword(fbo_addr + n * 2, pair);
+		ppu_ram_write32(fbo_addr + n * 2, pair);
+		// Keep the compositor's RGB result for scanout.  The packed native value
+		// is still written to DDR and shadowed for change detection; decoding it
+		// straight back to RGB here performed a redundant full-frame conversion.
+		native_shadow[n / 2] = pair;
 	}
 
 	// Framebuffer output bypasses the CPU too.  It has never held code, so in
@@ -1021,6 +1108,11 @@ void generalplus_gpm453x_game_state::sd_w(unsigned channel, offs_t offset, uint3
 			case 1:  m_sd_regs[channel][4] = 0xc0ff8000; break; // MMC SEND_OP_COND fallback
 			default: m_sd_regs[channel][4] = 0; break;
 		}
+		// Bit 6 starts the command engine.  Since this model completes the
+		// operation synchronously above, clear it before returning just as the
+		// hardware does on completion.  Leaving it set forced the SDK to escape
+		// through its timer-based error path and could hold Dynarmic in the poll.
+		m_sd_regs[channel][2] &= ~0x40U;
 		m_maincpu->set_input_line(armm_cpu_device::INPUT_LINE_IRQ0 + 52 + channel, ASSERT_LINE);
 	}
 	static unsigned log_count = 0;
@@ -1043,9 +1135,8 @@ uint32_t generalplus_gpm453x_game_state::screen_update(screen_device &screen, bi
 	int source_width, source_height;
 	ppu_display_size(source_width, source_height);
 
-	address_space &mem = m_maincpu->space(AS_PROGRAM);
-	uint32_t const index = mem.read_dword(current_buffer_index);
-	uint32_t const framebuffer = index < 3 ? mem.read_dword(framebuffer_table + index * 4) : 0;
+	uint32_t const index = ppu_ram_read32(current_buffer_index);
+	uint32_t const framebuffer = index < 3 ? ppu_ram_read32(framebuffer_table + index * 4) : 0;
 	if (!framebuffer || framebuffer > 0x02000000 - source_width * source_height * 2)
 	{
 		bitmap.fill(rgb_t::black(), cliprect);
@@ -1055,17 +1146,48 @@ uint32_t generalplus_gpm453x_game_state::screen_update(screen_device &screen, bi
 	uint32_t const enable = m_ppu_regs[0x1fc / 4];
 	bool const yuv_output = (enable & 0x500) == 0x500;
 	unsigned const yuv_type = (enable >> 20) & 3;
+	rgb_t const *cached = nullptr;
+	for (unsigned slot = 0; slot < 3; slot++)
+		if (m_ppu_rgb_cache_addr[slot] == framebuffer && m_ppu_rgb_cache[slot].size() == unsigned(source_width * source_height))
+		{
+			cached = m_ppu_rgb_cache[slot].data();
+			break;
+		}
+	if (m_ppu_scale_source_width != source_width || int(m_ppu_scale_x.size()) != bitmap.width())
+	{
+		m_ppu_scale_source_width = source_width;
+		m_ppu_scale_x.resize(bitmap.width());
+		for (unsigned x = 0; x < m_ppu_scale_x.size(); x++)
+			m_ppu_scale_x[x] = x * source_width / bitmap.width();
+	}
+	if (m_ppu_scale_source_height != source_height || int(m_ppu_scale_y.size()) != bitmap.height())
+	{
+		m_ppu_scale_source_height = source_height;
+		m_ppu_scale_y.resize(bitmap.height());
+		for (unsigned y = 0; y < m_ppu_scale_y.size(); y++)
+			m_ppu_scale_y[y] = y * source_height / bitmap.height();
+	}
+	if (cached)
+	{
+		for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+		{
+			rgb_t const *const source = cached + m_ppu_scale_y[y] * source_width;
+			for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+				bitmap.pix(y, x) = source[m_ppu_scale_x[x]];
+		}
+		return 0;
+	}
 	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
 	{
-		int const source_y = y * source_height / bitmap.height();
+		int const source_y = m_ppu_scale_y[y];
 		for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
 		{
-			int const source_x = x * source_width / bitmap.width();
+			int const source_x = m_ppu_scale_x[x];
 			uint32_t const pixel_index = source_y * source_width + source_x;
 			if (yuv_output)
-				bitmap.pix(y, x) = ppu_yuv_pixel(mem.read_dword(framebuffer + (pixel_index & ~1u) * 2), pixel_index & 1, yuv_type);
+				bitmap.pix(y, x) = ppu_yuv_pixel(ppu_ram_read32(framebuffer + (pixel_index & ~1u) * 2), pixel_index & 1, yuv_type);
 			else
-				bitmap.pix(y, x) = ppu_rgb565(mem.read_word(framebuffer + pixel_index * 2));
+				bitmap.pix(y, x) = ppu_rgb565(ppu_ram_read16(framebuffer + pixel_index * 2));
 		}
 	}
 	return 0;
@@ -1077,7 +1199,8 @@ void generalplus_gpm453x_game_state::machine_start()
 	// We skip the bootloader because it requires a working NAND controller to copy
 	// the runtime from NAND. The runtime is pre-loaded directly by bootstrap().
 	m_maincpu->set_vtor(0x00000000);
-	m_maincpu->set_fast_ram(0, 0x02000000, m_maincpu->space(AS_PROGRAM).get_write_ptr(0));
+	m_ram = static_cast<uint8_t *>(m_maincpu->space(AS_PROGRAM).get_write_ptr(0));
+	m_maincpu->set_fast_ram(0, 0x02000000, m_ram);
 
 	m_rf_timer = timer_alloc(FUNC(generalplus_gpm453x_game_state::rf_packet_tick), this);
 	m_rf_timer->adjust(attotime::from_hz(100), 0, attotime::from_hz(100));
@@ -1097,21 +1220,20 @@ void generalplus_gpm453x_game_state::machine_reset()
 //   mask    0x20  0x08  0x40  0x10  0x01  0x02  0x04  0x80
 //
 // That table is read straight out of LibJoypad_RfControlTask and is exact.
-// Which physical control each *mask* bit stands for is not confirmed: the
-// assignment below assumes the usual layout of mask 0x01/0x02/0x04/0x08 as
-// up/down/left/right and 0x10..0x80 as the face buttons.  Check it against
-// hardware before trusting it.
+// Menu navigation establishes the physical meanings used below: application
+// masks 0x40/0x10/0x80/0x08 are up/down/left/right and 0x02 confirms the
+// highlighted save.  The remaining face-button labels are still provisional.
 static INPUT_PORTS_START( gpm453x )
 	PORT_START("JOY")
 	PORT_BIT( 0x0001, IP_ACTIVE_HIGH, IPT_UNKNOWN )        // held separately at 0x142588
 	PORT_BIT( 0x0002, IP_ACTIVE_HIGH, IPT_BUTTON2 )        // mask 0x20
 	PORT_BIT( 0x0004, IP_ACTIVE_HIGH, IPT_JOYSTICK_RIGHT ) // mask 0x08
-	PORT_BIT( 0x0008, IP_ACTIVE_HIGH, IPT_BUTTON3 )        // mask 0x40
-	PORT_BIT( 0x0010, IP_ACTIVE_HIGH, IPT_BUTTON1 )        // mask 0x10
-	PORT_BIT( 0x0020, IP_ACTIVE_HIGH, IPT_JOYSTICK_UP )    // mask 0x01
-	PORT_BIT( 0x0040, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN )  // mask 0x02
-	PORT_BIT( 0x0080, IP_ACTIVE_HIGH, IPT_JOYSTICK_LEFT )  // mask 0x04
-	PORT_BIT( 0x0100, IP_ACTIVE_HIGH, IPT_START1 )         // mask 0x80
+	PORT_BIT( 0x0008, IP_ACTIVE_HIGH, IPT_JOYSTICK_UP )    // mask 0x40
+	PORT_BIT( 0x0010, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN )  // mask 0x10
+	PORT_BIT( 0x0020, IP_ACTIVE_HIGH, IPT_BUTTON3 )        // mask 0x01
+	PORT_BIT( 0x0040, IP_ACTIVE_HIGH, IPT_BUTTON1 )        // mask 0x02 (confirm/A)
+	PORT_BIT( 0x0080, IP_ACTIVE_HIGH, IPT_START1 )         // mask 0x04
+	PORT_BIT( 0x0100, IP_ACTIVE_HIGH, IPT_JOYSTICK_LEFT )  // mask 0x80
 	PORT_BIT( 0xfe00, IP_ACTIVE_HIGH, IPT_UNUSED )
 INPUT_PORTS_END
 
