@@ -169,6 +169,10 @@ if CPU_INCLUDE_DRC_NATIVE or CPU_INCLUDE_ASMJIT then
 		"asmjit",
 	}
 end
+if ARMM_DYNARMIC_ROOT then
+	libdirs { ARMM_DYNARMIC_ROOT .. "/lib" }
+	links { "dynarmic", "Zydis", "fmt", "mcl", "rt" }
+end
 if (STANDALONE~=true) then
 	links {
 		ext_lib("lua"),

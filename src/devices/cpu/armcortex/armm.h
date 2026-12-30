@@ -17,6 +17,7 @@
 #include "cpu/drccache.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -99,6 +100,7 @@ class armm_cpu_device : public cpu_device
 {
 public:
     armm_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+    virtual ~armm_cpu_device();
 
     void set_vtor(uint32_t vtor) { m_vtor = vtor & 0xffffff80U; }
     void set_debug_tx_address(uint32_t address) { m_debug_tx_address = address & ~1U; }
@@ -145,7 +147,7 @@ protected:
 
     // device_execute_interface
     virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
-    virtual uint32_t execute_max_cycles() const noexcept override { return 7; }
+    virtual uint32_t execute_max_cycles() const noexcept override { return 33; }
     virtual void execute_run() override;
     virtual void execute_set_input(int inputnum, int state) override;
 
@@ -311,6 +313,8 @@ private:
             if (m_code_page_base[page])
                 invalidate_code_page(page);
         }
+        if (m_dynarmic_enabled && offset < m_fast_ram_bytes && dynarmic_has_code_at(addr))
+            dynarmic_invalidate(addr, sizeof(T));
         if (offset < m_fast_ram_limit && !(addr & (sizeof(T) - 1)))
         {
             std::memcpy(m_fast_ram + offset, &value, sizeof(value));
@@ -399,6 +403,7 @@ private:
     static constexpr uint32_t CODE_PAGE_SHIFT = 12;                     // 4K guest pages
     static constexpr uint32_t CODE_PAGE_HALFWORDS = (1u << CODE_PAGE_SHIFT) / 2;
     static constexpr uint32_t BLOCK_NONE = 0xffffffffU;
+    static constexpr uint16_t BLOCKF_TRAP = 1U << 0;
     static constexpr unsigned BLOCK_MAX_OPS = 64;   // caps interrupt latency at
                                                     // ~0.33us at 193.5MHz
     static constexpr size_t OP_ARENA_MAX = 4u << 20;  // 64MB, then flush
@@ -432,6 +437,7 @@ private:
     static constexpr size_t NATIVE_CACHE_BYTES = 32 * 1024 * 1024;
 
     std::unique_ptr<drc_cache> m_native_cache;
+    std::vector<std::pair<armm_op_fn, void *>> m_native_stubs;
     bool m_native_enabled = false;
     // Code cache exhausted.  Acted on by the run loop, which can flush at a
     // point where no armm_block reference is live.
@@ -442,12 +448,18 @@ private:
     void native_init();
     void native_flush();
     bool native_compile(armm_block &blk);
+    void *native_stub(armm_op_fn fn);
 
     // Called from generated code.  Static because a plain function pointer is
     // what an emitted CALL needs; each one is the exact body the interpreter
     // would have run inline at that point.
-    static void native_check_exceptions(armm_cpu_device *cpu);
-    static void native_systick(armm_cpu_device *cpu);
+    static void native_systick(armm_cpu_device *cpu, unsigned instructions);
+
+#if defined(__x86_64__) || defined(_M_X64)
+    static constexpr bool native_supported() { return true; }
+#else
+    static constexpr bool native_supported() { return false; }
+#endif
 
     static armm_op_fn classify16(uint16_t op);
     static armm_op_fn classify32(uint32_t op);
@@ -462,6 +474,20 @@ private:
     void execute_block(const armm_block &blk);
     void execute_run_cached();
     void execute_run_interpreted();
+
+    // Optional Dynarmic A32/Thumb backend.  Kept behind an opaque state so the
+    // core does not expose third-party headers to every translation unit.
+    class dynarmic_state;
+    dynarmic_state *m_dynarmic = nullptr;
+    bool m_dynarmic_enabled = false;
+    void dynarmic_init();
+    void dynarmic_destroy();
+    void dynarmic_flush();
+    void dynarmic_invalidate(uint32_t start, size_t bytes);
+    bool dynarmic_has_code_at(uint32_t address) const;
+    void dynarmic_request_exit();
+    void execute_run_dynarmic();
+    void dynarmic_interpret(uint32_t pc, size_t instructions);
 
     void execute_thumb16(uint16_t op);
     void execute_thumb32(uint32_t op);

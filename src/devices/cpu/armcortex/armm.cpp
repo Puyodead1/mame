@@ -357,6 +357,8 @@ void armm_cpu_device::execute_set_input(int inputnum, int state)
     {
         if (state)
             m_nmi_pending = true;
+        if (state)
+            dynarmic_request_exit();
         return;
     }
 
@@ -365,7 +367,10 @@ void armm_cpu_device::execute_set_input(int inputnum, int state)
         return;
 
     if (state)
+    {
         m_irq_pending |= (uint64_t(1) << irq);
+        dynarmic_request_exit();
+    }
     else
         m_irq_pending &= ~(uint64_t(1) << irq);
 }
@@ -1806,9 +1811,13 @@ void armm_cpu_device::execute_run()
     // is attached.  -nodrc selects the plain interpreter in the same binary,
     // which is both the A/B measurement and the debugging escape hatch.
     //
-    // Both paths are off unless ARMM_JIT is set in the environment:
+    // Dynarmic is the default when it was compiled in; otherwise the in-tree
+    // native backend remains the default on supported hosts.  The environment
+    // remains useful for A/B testing and non-native cache development:
+    //   ARMM_JIT=0      interpreter
     //   ARMM_JIT=1      block cache plus the native x86-64 back end
     //   ARMM_JIT=cache  block cache only, executed by execute_block()
+    //   ARMM_JIT=dynarmic  Dynarmic A32/Thumb translator (when compiled in)
     // On its own the block cache is measurably *slower* than the interpreter
     // on this workload; it is kept because it is the front end the native back end
     // compiles from, and because it is the reference the native path is diffed
@@ -1817,14 +1826,33 @@ void armm_cpu_device::execute_run()
     {
         char const *const env = std::getenv("ARMM_JIT");
         if (!env)
+#if defined(ARMM_HAS_DYNARMIC)
+            return 3;
+#else
+            return native_supported() ? 2 : 0;
+#endif
+        if (env[0] == '0')
             return 0;
         if (env[0] == '1')
             return 2;           // cache + native
         if (env[0] == 'c')
             return 1;           // cache only
+        if (env[0] == 'd')
+            return 3;           // Dynarmic
         return 0;
     }();
-    m_jit_enabled = jit_requested != 0 && m_fast_ram_limit != 0 && allow_drc();
+    m_dynarmic_enabled = jit_requested == 3 && m_fast_ram_limit != 0 && allow_drc();
+#if !defined(ARMM_HAS_DYNARMIC)
+    m_dynarmic_enabled = false;
+#endif
+    if (m_dynarmic_enabled)
+    {
+        m_code_page_base = nullptr;
+        dynarmic_init();
+        execute_run_dynarmic();
+        return;
+    }
+    m_jit_enabled = jit_requested != 0 && jit_requested != 3 && m_fast_ram_limit != 0 && allow_drc();
 #if ARMM_TRACE
     m_jit_enabled = false;      // the trace is emitted from the interpreter loop
 #endif

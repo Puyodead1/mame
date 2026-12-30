@@ -207,12 +207,18 @@ end
 --------------------------------------------------
 
 if CPUS["ARMM"] then
+	ARMM_DYNARMIC_ROOT = os.getenv("DYNARMIC_ROOT")
 	files {
 		MAME_DIR .. "src/devices/cpu/armcortex/armm.cpp",
 		MAME_DIR .. "src/devices/cpu/armcortex/armmjit.cpp",
 		MAME_DIR .. "src/devices/cpu/armcortex/armmnative.cpp",
+		MAME_DIR .. "src/devices/cpu/armcortex/armmdynarmic.cpp",
 		MAME_DIR .. "src/devices/cpu/armcortex/armm.h",
 	}
+	if ARMM_DYNARMIC_ROOT then
+		includedirs { ARMM_DYNARMIC_ROOT .. "/include" }
+		defines { "ARMM_HAS_DYNARMIC=1" }
+	end
 	-- The Cortex-M core carries its own native x86-64 back end.
 	-- It emits calls to the interpreter's own handlers, so it needs asmjit and
 	-- the executable-memory cache but none of the UML machinery; pull those two

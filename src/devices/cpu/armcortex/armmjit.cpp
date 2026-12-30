@@ -103,8 +103,20 @@ bool armm_cpu_device::t16_ends_block(uint16_t op)
 {
 	uint8_t const bits15_10 = op >> 10;
 
-	if (bits15_10 == 0x11)                  return true;  // hi-reg ADD/MOV, BX/BLX
-	if (bits15_10 >= 0x2c && bits15_10 < 0x30) return true;  // CBZ/CBNZ, POP with PC
+	if (bits15_10 == 0x11)
+	{
+		unsigned const opc = (op >> 8) & 3;
+		unsigned const rdn = (op & 7) | (BIT(op, 7) << 3);
+		return opc == 3 || ((opc == 0 || opc == 2) && rdn == 15);
+	}
+	if (bits15_10 >= 0x2c && bits15_10 < 0x30)
+	{
+		if ((op & 0xf500) == 0xb100) return true; // CBZ/CBNZ
+		if ((op & 0xf600) == 0xb400) return BIT(op, 11) && BIT(op, 8); // POP {PC}
+		if ((op & 0xffe8) == 0xb660) return true; // CPS changes exception masks
+		if ((op & 0xff00) == 0xbf00)
+			return (op & 0xf) != 0 || (op & 0xfff0) == 0xbf30; // IT or WFI
+	}
 	if (bits15_10 >= 0x34)                  return true;  // Bcc, SVC, UDF, B
 	return false;
 }
@@ -114,11 +126,27 @@ bool armm_cpu_device::t32_ends_block(uint32_t op)
 	switch ((op >> 27) & 3)
 	{
 		case 0b01:
-			// LDM-with-PC, LDRD, TBB/TBH all live in load/store multiple.
-			return !BIT(op, 26) && !BIT(op, 25);
+			if (BIT(op, 26) || BIT(op, 25))
+				return false;
+			if ((op & 0xfff0ffe0) == 0xe8d0f000) // TBB/TBH
+				return true;
+			if (!BIT(op, 22)) // ordinary LDM/STM
+				return BIT(op, 20) && BIT(op, 15); // LDM including PC
+			// Doubleword/exclusive encodings should not name PC, but keep
+			// malformed encodings conservative.
+			return ((op >> 12) & 15) == 15 || ((op >> 8) & 15) == 15;
 
 		case 0b10:
-			return BIT(op, 15);             // branch and misc-control
+			if (!BIT(op, 15))
+				return false;
+			if (BIT(op, 12))
+				return true; // B/BL
+			if ((((op >> 22) & 15) >> 1) != 7)
+				return true; // conditional B
+			{
+				unsigned const op7 = (op >> 20) & 0x7f;
+				return op7 == 0x38 || op7 == 0x39 || op7 == 0x3b; // MSR/barrier
+			}
 
 		case 0b11:
 			// Load/store single with Rt = PC, i.e. LDR pc, [...].
@@ -139,6 +167,7 @@ void armm_cpu_device::jit_flush()
 		page.reset();
 	m_code_dirty = false;
 	native_flush();
+	dynarmic_flush();
 }
 
 // Discards every block compiled from this page.  Blocks never span a page
@@ -165,7 +194,10 @@ void armm_cpu_device::invalidate_code_page(uint32_t page)
 
 void armm_cpu_device::invalidate_code_range(uint32_t start, uint32_t bytes)
 {
-	if (!bytes || m_code_page.empty())
+	if (!bytes)
+		return;
+	dynarmic_invalidate(start, bytes);
+	if (m_code_page.empty())
 		return;
 
 	uint64_t const last = uint64_t(start) + bytes - 1;
@@ -271,7 +303,7 @@ uint32_t armm_cpu_device::compile_block(uint32_t pc)
 	if (!count)
 		return BLOCK_NONE;
 
-	m_blocks.push_back({ first, pc, uint16_t(count), 0, nullptr });
+	m_blocks.push_back({ first, pc, uint16_t(count), uint16_t(is_trap_pc(pc) ? BLOCKF_TRAP : 0), nullptr });
 	uint32_t const index = uint32_t(m_blocks.size() - 1);
 	m_code_page[page][(pc & ((1u << CODE_PAGE_SHIFT) - 1)) >> 1] = index;
 	return index;
@@ -392,15 +424,10 @@ void armm_cpu_device::execute_run_cached()
 			continue;
 		}
 
-		// Both of these are forced block starts, so testing them once per block
-		// covers every PC at which they could have fired.
-		if (pc_trap())
-			continue;
-
 		if (m_r[15] == m_debug_tx_address)
 			m_debug_tx_cb(m_r[0] & 0xff);
 
-		uint32_t const index = lookup_block(m_r[15]);
+		uint32_t index = lookup_block(m_r[15]);
 		if (index == BLOCK_NONE)
 		{
 			// PC outside the flat RAM window: nothing to cache.  Fall back to
@@ -410,10 +437,32 @@ void armm_cpu_device::execute_run_cached()
 			return;
 		}
 
+		// Trap identity is compile-time block metadata.  Ordinary blocks pay
+		// no bitmap/binary-search/switch precheck at all.  Re-look-up after a
+		// falling-through trap because it may have invalidated guest code.
+		if (m_blocks[index].flags & BLOCKF_TRAP)
+		{
+			if (pc_trap())
+				continue;
+			index = lookup_block(m_r[15]);
+			if (index == BLOCK_NONE)
+			{
+				execute_run_interpreted();
+				return;
+			}
+		}
+
 		armm_block &blk = m_blocks[index];
 		// Native code assumes ITSTATE is zero on entry (see native_compile());
 		// a block reached in the middle of an IT sequence runs interpreted.
-		if (m_native_enabled && m_itstate == 0)
+		// Native blocks deliberately omit the per-op timeslice test.  The
+		// largest instruction debit is a 32-register FPU transfer plus its base
+		// cycle, so this conservative admission test guarantees the complete
+		// block fits.  A short processor-clock SysTick reload needs per-op
+		// observation and uses the cached interpreter as well.
+		bool const native_budget = m_icount >= int(blk.count) * 33;
+		bool const short_systick = (m_systick_ctrl & 5) == 5 && m_systick_load < BLOCK_MAX_OPS;
+		if (m_native_enabled && m_itstate == 0 && native_budget && !short_systick)
 		{
 			if (!blk.native)
 				native_compile(blk);
