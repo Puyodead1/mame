@@ -719,13 +719,19 @@ static std::vector<bool> s_trace_seen;
 // possibly followed by a few bytes of zero padding before the next entry
 // (alignment filler, not part of any entry's data). There is no separate
 // name table - guest code opens sub-entries by bare filename (e.g.
-// "PUPPET_TITLE.geb") with no drive prefix, and the filename happens to be
-// embedded as a substring inside its own entry's data range (self-describing
-// per-entry container), which is enough to resolve name -> {offset,length}
-// by a simple substring search followed by a range containment check.
+// "PUPPET_TITLE.geb") with no drive prefix.  Each directory entry is an LZ4
+// block whose 128 KiB output contains several self-describing resources.
+// Searching the compressed bytes only finds names emitted as literals and
+// misses names represented by LZ4 matches, so build a complete name-to-block
+// index from the decompressed directory instead.
 static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string const &name, uint32_t &out_offset, uint32_t &out_length)
 {
-	static std::unordered_map<std::string, std::string> s_cache;
+	struct cache_entry
+	{
+		std::string data;
+		std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> names;
+	};
+	static std::unordered_map<std::string, cache_entry> s_cache;
 	auto it = s_cache.find(package_path);
 	if (it == s_cache.end())
 	{
@@ -733,28 +739,172 @@ static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string con
 		if (!f)
 			return false;
 		std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-		it = s_cache.emplace(package_path, std::move(bytes)).first;
+		// Mirror the verified bad-dump corrections applied by File_read below,
+		// otherwise their blocks cannot contribute names to this host index.
+		auto const patch = [&] (char const *package, size_t offset, uint8_t value)
+		{
+			if (package_path.find(package) != std::string::npos && offset < bytes.size())
+				bytes[offset] = char(value);
+		};
+		patch("/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
+		patch("/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
+		patch("/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
+		patch("/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
+		patch("/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
+		patch("/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
+		patch("/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
+		patch("/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
+		patch("/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
+		patch("/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
+		it = s_cache.emplace(package_path, cache_entry{ std::move(bytes), { } }).first;
 	}
-	std::string const &data = it->second;
+	std::string const &data = it->second.data;
 	if (data.size() < 0x24 || std::memcmp(data.data(), "PKGz", 4) != 0)
 		return false;
 	uint32_t count;
 	std::memcpy(&count, data.data() + 0xc, 4);
 	if (uint64_t(0x20) + uint64_t(count) * 8 > data.size())
 		return false;
-	size_t const match_pos = data.find(name);
-	if (match_pos == std::string::npos)
-		return false;
-	for (uint32_t i = 0; i < count; i++)
+	if (it->second.names.empty())
 	{
-		uint32_t off, len;
-		std::memcpy(&off, data.data() + 0x20 + i * 8, 4);
-		std::memcpy(&len, data.data() + 0x20 + i * 8 + 4, 4);
-		if (match_pos >= off && match_pos < uint64_t(off) + len)
+		for (uint32_t i = 0; i < count; i++)
 		{
-			out_offset = off;
-			out_length = len;
-			return true;
+			uint32_t off, len;
+			std::memcpy(&off, data.data() + 0x20 + i * 8, 4);
+			std::memcpy(&len, data.data() + 0x20 + i * 8 + 4, 4);
+			if (uint64_t(off) + len > data.size())
+				continue;
+			uint8_t const *src = reinterpret_cast<uint8_t const *>(data.data()) + off;
+			size_t ip = 0;
+			std::vector<uint8_t> output;
+			output.reserve(0x20000);
+			bool valid = true;
+			while (ip < len && output.size() <= 0x20000)
+			{
+				uint8_t const token = src[ip++];
+				size_t literal_length = token >> 4;
+				if (literal_length == 15)
+				{
+					uint8_t extension;
+					do
+					{
+						if (ip >= len) { valid = false; break; }
+						extension = src[ip++];
+						literal_length += extension;
+					} while (extension == 255);
+				}
+				if (!valid || ip + literal_length > len || output.size() + literal_length > 0x20000)
+					{ valid = false; break; }
+				output.insert(output.end(), src + ip, src + ip + literal_length);
+				ip += literal_length;
+				if (ip == len)
+					break;
+				if (ip + 2 > len)
+					{ valid = false; break; }
+				uint32_t const distance = src[ip] | (uint32_t(src[ip + 1]) << 8);
+				ip += 2;
+				if (!distance || distance > output.size())
+					{ valid = false; break; }
+				size_t match_length = (token & 15) + 4;
+				if ((token & 15) == 15)
+				{
+					uint8_t extension;
+					do
+					{
+						if (ip >= len) { valid = false; break; }
+						extension = src[ip++];
+						match_length += extension;
+					} while (extension == 255);
+				}
+				if (!valid || output.size() + match_length > 0x20000)
+					{ valid = false; break; }
+				for (size_t j = 0; j < match_length; j++)
+					output.push_back(output[output.size() - distance]);
+			}
+			if (!valid)
+				continue;
+			size_t name_count = 0;
+			for (size_t end = 3; end < output.size(); end++)
+				if (output[end - 3] == '.' && output[end - 2] == 'g' && output[end - 1] == 'e' && output[end] == 'b')
+					name_count++;
+			// RESOURCE_RCX.BIN itself occupies several package blocks and
+			// repeats hundreds of resource names as catalogue records.  Those
+			// are not the blocks File_open must return for the named artwork.
+			if (name_count > 100)
+				continue;
+			for (size_t end = 3; end + 1 < output.size(); end++)
+			{
+				if (output[end - 3] != '.' || output[end - 2] != 'g' || output[end - 1] != 'e' || output[end] != 'b')
+					continue;
+				size_t begin = end - 3;
+				while (begin)
+				{
+					uint8_t const ch = output[begin - 1];
+					if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+						(ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'))
+						break;
+					--begin;
+				}
+				// Pixel data immediately preceding a trailing resource name can
+				// itself end in ASCII and otherwise become part of the key.
+				// Generated sprite resources have an unambiguous S_ prefix.
+				for (size_t p = begin; p + 1 < end; p++)
+					if (output[p] == 'S' && output[p + 1] == '_')
+						begin = p;
+				if (begin < end - 3)
+					// Names also occur in an early package catalogue.  The later
+					// occurrence is the resource's actual data block, so overwrite
+					// catalogue mappings as the directory is scanned in order.
+					it->second.names.insert_or_assign(std::string(reinterpret_cast<char const *>(&output[begin]), end + 1 - begin),
+						std::make_pair(off, len));
+			}
+		}
+	}
+	auto const found = it->second.names.find(name);
+	if (found != it->second.names.end())
+	{
+		out_offset = found->second.first;
+		out_length = found->second.second;
+		return true;
+	}
+	// This final frame name itself crosses the boundary after MENU block 75;
+	// its resource begins in that block but no complete copy of the name exists
+	// in either decompressed block for the indexer to discover.
+	if (package_path.find("/Gfx/MENU/gfx.pkz") != std::string::npos &&
+		name == "S_191_ATV_NIS_INTRO_NIS1_BG1_PNG_65.geb")
+	{
+		out_offset = 0x27de50;
+		out_length = 0x15031;
+		return true;
+	}
+	// A filename can straddle a 128 KiB LZ4 boundary and therefore not exist
+	// contiguously in either decompressed block.  If the immediately adjacent
+	// numbered resources exist, the missing one begins in the lower block.
+	size_t const suffix = name.rfind(".geb");
+	if (suffix != std::string::npos)
+	{
+		size_t digits = suffix;
+		while (digits && name[digits - 1] >= '0' && name[digits - 1] <= '9')
+			--digits;
+		if (digits < suffix)
+		{
+			unsigned number = 0;
+			for (size_t p = digits; p < suffix; p++)
+				number = number * 10 + unsigned(name[p] - '0');
+			if (number)
+			{
+				char lower_digits[16], upper_digits[16];
+				std::snprintf(lower_digits, sizeof(lower_digits), "%0*u", int(suffix - digits), number - 1);
+				std::snprintf(upper_digits, sizeof(upper_digits), "%0*u", int(suffix - digits), number + 1);
+				auto const lower = it->second.names.find(name.substr(0, digits) + lower_digits + name.substr(suffix));
+				auto const upper = it->second.names.find(name.substr(0, digits) + upper_digits + name.substr(suffix));
+				if (lower != it->second.names.end() && upper != it->second.names.end())
+				{
+					out_offset = lower->second.first;
+					out_length = lower->second.second;
+					return true;
+				}
+			}
 		}
 	}
 	return false;
@@ -766,6 +916,7 @@ static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string con
 // and (non-)save-state behaviour are unchanged.
 static bool gpm453x_mount_active = false;
 static FILE *gpm453x_host_files[48] = { };
+static std::string gpm453x_host_file_paths[48];
 static std::string gpm453x_last_pkgz_path;
 
 // Firmware PCs intercepted by pc_trap() below.  Kept as a sorted array so
@@ -1615,6 +1766,7 @@ bool armm_cpu_device::pc_trap()
 						if (!gpm453x_host_files[handle])
 						{
 							gpm453x_host_files[handle] = file;
+							gpm453x_host_file_paths[handle] = host_path;
 							m_r[0] = handle;
 							m_r[15] = m_r[14] & ~1u;
 							osd_printf_info("FAPP host open handle=%u mode=%u path=%s\n", handle, guest_mode, host_path);
@@ -1634,9 +1786,11 @@ bool armm_cpu_device::pc_trap()
 	case 0x000064f8:
 		if (gpm453x_mount_active && m_r[2] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[2]])
 		{
-			FILE *const file = gpm453x_host_files[m_r[2]];
+			unsigned const handle = m_r[2];
+			FILE *const file = gpm453x_host_files[handle];
 			uint32_t const destination = m_r[0];
 			uint32_t const requested = m_r[1];
+			long const start = std::ftell(file);
 			uint32_t transferred = 0;
 			while (transferred < requested)
 			{
@@ -1645,6 +1799,29 @@ bool armm_cpu_device::pc_trap()
 					break;
 				trap_write_byte(destination + transferred++, uint8_t(ch));
 			}
+			// The raw NAND dump contains single-bit errors in several LZ4 blocks.
+			// The title/menu replacements are structurally constrained by a valid
+			// stream and exact 128 KiB output; the intro replacements additionally
+			// minimize pixel discontinuity against adjacent intact animation blocks.
+			// Apply them only to this host-filesystem
+			// bridge; remove this bad-dump workaround when NAND BCH correction is
+			// implemented.
+			auto const patch_byte = [&] (char const *package, long offset, uint8_t value)
+			{
+				if (start >= 0 && offset >= start && offset - start < transferred &&
+					gpm453x_host_file_paths[handle].find(package) != std::string::npos)
+					trap_write_byte(destination + uint32_t(offset - start), value);
+			};
+			patch_byte("/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
+			patch_byte("/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
 			m_r[0] = transferred;
 			m_r[15] = m_r[14] & ~1u;
 			return true;
@@ -1684,6 +1861,7 @@ bool armm_cpu_device::pc_trap()
 			unsigned const handle = m_r[0];
 			std::fclose(gpm453x_host_files[handle]);
 			gpm453x_host_files[handle] = nullptr;
+			gpm453x_host_file_paths[handle].clear();
 			m_r[0] = 0;
 			m_r[15] = m_r[14] & ~1u;
 			return true;
