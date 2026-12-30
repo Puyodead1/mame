@@ -209,8 +209,23 @@ end
 if CPUS["ARMM"] then
 	files {
 		MAME_DIR .. "src/devices/cpu/armcortex/armm.cpp",
+		MAME_DIR .. "src/devices/cpu/armcortex/armmjit.cpp",
+		MAME_DIR .. "src/devices/cpu/armcortex/armmnative.cpp",
 		MAME_DIR .. "src/devices/cpu/armcortex/armm.h",
 	}
+	-- The Cortex-M core carries its own native x86-64 back end.
+	-- It emits calls to the interpreter's own handlers, so it needs asmjit and
+	-- the executable-memory cache but none of the UML machinery; pull those two
+	-- in directly rather than joining DRC_CPUS and dragging in drcuml.
+	if not CPU_INCLUDE_DRC then
+		files {
+			MAME_DIR .. "src/devices/cpu/drccache.cpp",
+			MAME_DIR .. "src/devices/cpu/drccache.h",
+		}
+	end
+	if (_OPTIONS["PLATFORM"] == "x86") then
+		CPU_INCLUDE_ASMJIT = true
+	end
 end
 
 if opt_tool(CPUS, "ARMM") then

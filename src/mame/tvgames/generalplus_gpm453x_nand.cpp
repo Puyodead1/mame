@@ -525,6 +525,11 @@ void generalplus_gpm453x_game_state::nand_dma_w(offs_t offset, uint32_t data)
 						uint8_t b = (m_nand_armed && src + i < m_nandrom_size) ? m_nandrom[src + i] : 0xffu;
 						mem.write_byte(m_nand_dma_dest + i, b);
 					}
+					// This lands straight in guest RAM through the address
+					// space, so it never trips the CPU's block-cache store
+					// barrier -- and it is how executable content (the FAPP
+					// overlay among it) gets loaded in the first place.
+					m_maincpu->invalidate_code_range(m_nand_dma_dest, m_nand_dma_size);
 					m_nand_pos += m_nand_dma_size;
 				}
 				// completion interrupt (NVIC IRQ 47, enabled by the NAND HAL via
@@ -963,6 +968,12 @@ void generalplus_gpm453x_game_state::ppu_composite()
 			ppu_pack_rgb565(framebuffer[n]) | (uint32_t(ppu_pack_rgb565(framebuffer[n + 1])) << 16);
 		mem.write_dword(fbo_addr + n * 2, pair);
 	}
+
+	// Framebuffer output bypasses the CPU too.  It has never held code, so in
+	// practice this walks a run of empty page slots and returns -- but the span
+	// is driver-controlled, and the alternative to spending that once a frame is
+	// a silent wrong-code bug if it ever moves.
+	m_maincpu->invalidate_code_range(fbo_addr, uint32_t(framebuffer.size()) * 2);
 
 	static unsigned frame_log = 0;
 	if (frame_log < 8 || !(frame_log % 120))

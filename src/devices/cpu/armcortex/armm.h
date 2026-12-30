@@ -14,7 +14,12 @@
 
 #include "armmdasm.h"
 
+#include "cpu/drccache.h"
+
+#include <algorithm>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 //**************************************************************************
 //  REGISTER ENUMERATION
@@ -112,6 +117,13 @@ public:
         m_fast_ram_bytes = base && bytes >= 4 ? bytes : 0;
         m_fast_ram = static_cast<uint8_t *>(base);
     }
+
+    // Drop any cached decoded blocks overlapping [start, start+bytes).  Must be
+    // called by anything that writes guest RAM behind the CPU's back -- DMA, the
+    // host-file bridge, loaders -- because those writes never reach ram_write()
+    // and so never trip the store barrier.  Safe (a no-op) when the block cache
+    // is off; safe to over-invalidate.
+    void invalidate_code_range(uint32_t start, uint32_t bytes);
 
     // IRQ input lines (external interrupts 0..ARMM_NUM_IRQ-1)
     // Plus dedicated lines for NMI
@@ -281,6 +293,24 @@ private:
     {
 #ifdef LSB_FIRST
         uint32_t const offset = addr - m_fast_ram_start;
+
+        // Block-cache store barrier.  A page slot is non-null only once a block
+        // has been compiled from that page and not yet invalidated, so for
+        // ordinary data stores this is one load and a branch that is never
+        // taken.  It is deliberately gated on the RAM window -- code only ever
+        // executes from there, so an MMIO store cannot invalidate anything --
+        // and it reads a cached base pointer rather than the vector's own
+        // members, which would put two more loads on the store path.
+        //
+        // Blocks never span a page, so dropping the page's lookup table
+        // discards every block that could contain the address; no reverse map
+        // from address to containing block is required.
+        if (m_code_page_base && offset < m_fast_ram_bytes)
+        {
+            uint32_t const page = addr >> CODE_PAGE_SHIFT;
+            if (m_code_page_base[page])
+                invalidate_code_page(page);
+        }
         if (offset < m_fast_ram_limit && !(addr & (sizeof(T) - 1)))
         {
             std::memcpy(m_fast_ram + offset, &value, sizeof(value));
@@ -321,6 +351,118 @@ private:
     bool check_cond(uint8_t cond) const;
 
     // Thumb instruction handlers
+    //----------------------------------------------------------------------
+    // Block cache (armmjit.cpp)
+    //
+    // Each guest instruction is decoded once into an armm_op and cached per
+    // basic block.  Execution reuses the t16_*/t32_* handlers verbatim, so no
+    // instruction semantics live here; what the cache removes is the per
+    // instruction fetch, the 32-vs-16 classification and the dispatch ladder.
+    //----------------------------------------------------------------------
+
+    // 16 bytes, so four ops share a cache line.  Deliberately holds no decoded
+    // operands yet -- pre-extracted rd/rn/imm fields are Phase 4, and adding
+    // them now would widen the record before there is a measurement to justify
+    // it.  A native backend consumes this same array.
+    struct armm_op
+    {
+        void (*fn)(armm_cpu_device &, uint32_t);  // flat thunk; a pointer-to-member
+                                                  // would be 16 bytes on its own
+        uint32_t raw;                             // opcode, already fetched
+        uint32_t pc_next;                         // PC as the handler must see it:
+                                                  // instruction address + 2 or + 4
+    };
+
+    // Plain pointer, not a reference, so generated code can take it in RDI and
+    // keep it in RBX for the whole block.
+    using armm_native_fn = void (*)(armm_cpu_device *);
+
+    struct armm_block
+    {
+        uint32_t first;     // index of the first op in m_ops
+        uint32_t pc;        // guest address the block was compiled for
+        uint16_t count;
+        uint16_t flags;     // reserved: chain slots
+        // Emitted x86-64 for this block, or null if it has not been compiled
+        // yet or could not be.  Lives in m_native_cache and dies with it.
+        armm_native_fn native;
+    };
+
+    using armm_op_fn = void (*)(armm_cpu_device &, uint32_t);
+
+    // Turns a pointer-to-member into a plain function pointer.  T is the
+    // handler's own operand width, so the t16 handlers still receive uint16_t
+    // and truncation happens here rather than in every caller.
+    template <typename T, void (armm_cpu_device::*F)(T)>
+    static void op_thunk(armm_cpu_device &cpu, uint32_t op) { (cpu.*F)(T(op)); }
+
+    static constexpr uint32_t CODE_PAGE_SHIFT = 12;                     // 4K guest pages
+    static constexpr uint32_t CODE_PAGE_HALFWORDS = (1u << CODE_PAGE_SHIFT) / 2;
+    static constexpr uint32_t BLOCK_NONE = 0xffffffffU;
+    static constexpr unsigned BLOCK_MAX_OPS = 64;   // caps interrupt latency at
+                                                    // ~0.33us at 193.5MHz
+    static constexpr size_t OP_ARENA_MAX = 4u << 20;  // 64MB, then flush
+
+    bool m_jit_enabled = false;
+    // Set when a store lands on a page holding compiled code.  Polled by the
+    // block executor so a block that modifies itself abandons its stale ops
+    // immediately rather than at the next block boundary.
+    bool m_code_dirty = false;
+    std::vector<armm_op> m_ops;
+    std::vector<armm_block> m_blocks;
+    // Two-level: page index -> lazily allocated table of block indices, one per
+    // halfword.  Two loads and a shift to look a block up; no hashing, no
+    // collisions, and a page's mere presence is the "contains code" bit the
+    // store barrier tests.
+    std::vector<std::unique_ptr<uint32_t[]>> m_code_page;
+    // m_code_page.data(), or null while the cache is off.  Cached so the store
+    // barrier is one member load instead of three.
+    std::unique_ptr<uint32_t[]> *m_code_page_base = nullptr;
+    uint64_t m_pages_compiled = 0;   // instrumentation only
+
+    //----------------------------------------------------------------------
+    //  NATIVE BACK END
+    //
+    // Straight-line x86-64 that calls the same t16_*/t32_* handlers the
+    // interpreter calls, one direct CALL per guest instruction.  Direct is the
+    // whole point: the predecoded-op cache lost to the interpreter because it
+    // funnelled every opcode through one indirect call site.
+    //----------------------------------------------------------------------
+
+    static constexpr size_t NATIVE_CACHE_BYTES = 32 * 1024 * 1024;
+
+    std::unique_ptr<drc_cache> m_native_cache;
+    bool m_native_enabled = false;
+    // Code cache exhausted.  Acted on by the run loop, which can flush at a
+    // point where no armm_block reference is live.
+    bool m_native_full = false;
+    uint64_t m_native_blocks = 0;    // instrumentation only
+    uint64_t m_native_bytes = 0;
+
+    void native_init();
+    void native_flush();
+    bool native_compile(armm_block &blk);
+
+    // Called from generated code.  Static because a plain function pointer is
+    // what an emitted CALL needs; each one is the exact body the interpreter
+    // would have run inline at that point.
+    static void native_check_exceptions(armm_cpu_device *cpu);
+    static void native_systick(armm_cpu_device *cpu);
+
+    static armm_op_fn classify16(uint16_t op);
+    static armm_op_fn classify32(uint32_t op);
+    static bool t16_ends_block(uint16_t op);
+    static bool t32_ends_block(uint32_t op);
+    bool jit_read16(uint32_t pc, uint16_t &out) const;
+    bool jit_block_start(uint32_t pc) const;
+    void jit_flush();
+    void invalidate_code_page(uint32_t page);
+    uint32_t compile_block(uint32_t pc);
+    uint32_t lookup_block(uint32_t pc);
+    void execute_block(const armm_block &blk);
+    void execute_run_cached();
+    void execute_run_interpreted();
+
     void execute_thumb16(uint16_t op);
     void execute_thumb32(uint32_t op);
 
@@ -361,6 +503,25 @@ private:
     void exception_entry(int exc_num);
     void exception_return(uint32_t exc_return);
     void check_pending_exceptions();
+
+	// GPM453x firmware PC traps (see pc_trap() in armm.cpp).  Returns true if
+	// the instruction at the current PC was handled by a trap and must be
+	// skipped.  s_trap_pcs is the sorted set of PCs it can intercept, exposed
+	// so the block compiler can force a block boundary at each of them.
+	bool pc_trap();
+
+	// Guest-RAM writes issued by the traps.  See armm.cpp: they bypass the block
+	// cache's store barrier, so they must invalidate explicitly.
+	void trap_write_byte(uint32_t addr, uint8_t value);
+	void trap_write_dword(uint32_t addr, uint32_t value);
+	static constexpr unsigned TRAP_PC_COUNT = 42;
+	static const uint32_t s_trap_pcs[TRAP_PC_COUNT];
+	static bool is_trap_pc(uint32_t pc)
+	{
+		return std::binary_search(std::begin(s_trap_pcs), std::end(s_trap_pcs), pc);
+	}
+
+
     int  highest_priority_pending() const;
     uint32_t exception_priority(int exc) const;
 

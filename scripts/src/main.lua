@@ -164,7 +164,7 @@ end
 		ext_lib("jpeg"),
 		"7z",
 	}
-if CPU_INCLUDE_DRC_NATIVE then
+if CPU_INCLUDE_DRC_NATIVE or CPU_INCLUDE_ASMJIT then
 	links {
 		"asmjit",
 	}

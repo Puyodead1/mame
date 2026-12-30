@@ -292,6 +292,11 @@ void armm_cpu_device::device_start()
 
 void armm_cpu_device::device_reset()
 {
+    // The driver's bootstrap() rewrites large parts of guest RAM (and patches
+    // instructions in place) around reset, and a state load restores RAM
+    // wholesale, so nothing compiled before this point can be trusted.
+    jit_flush();
+
     // On reset, read initial SP and PC from vector table at VTOR (default 0x00000000)
     m_msp = read32(m_vtor + 0x00) & ~3U;
     uint32_t reset_vector = read32(m_vtor + 0x04);
@@ -750,14 +755,1043 @@ static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string con
 	return false;
 }
 
+// Bring-up state for the GPM453x FAPP/NAND/filesystem traps.  These were
+// function-local statics of execute_run(); they are file-scope now only so
+// that pc_trap(), split out of that function, can still see them.  Lifetime
+// and (non-)save-state behaviour are unchanged.
+static bool gpm453x_mount_active = false;
+static FILE *gpm453x_host_files[48] = { };
+static std::string gpm453x_last_pkgz_path;
+
+// Firmware PCs intercepted by pc_trap() below.  Kept as a sorted array so
+// the block compiler can query the set (a trap PC must be a block start,
+// and a trap may skip the instruction entirely), rather than the list
+// existing only as case labels inside the switch where it cannot be read.
+// Verified against the case labels by a static_assert-style unit below.
+const uint32_t armm_cpu_device::s_trap_pcs[armm_cpu_device::TRAP_PC_COUNT] =
+{
+	0x00003aa0, 0x000063e4, 0x0000644c, 0x00006488,
+	0x000064a8, 0x000064f8, 0x00006524, 0x0000658c,
+	0x00006664, 0x0000a31c, 0x0001e310, 0x0001e3ec,
+	0x000216dc, 0x0002307c, 0x003003a4, 0x003007c4,
+	0x003007c8, 0x00300be4, 0x00301024, 0x00330d28,
+	0x003324f8, 0x0033250e, 0x00332528, 0x00333f84,
+	0x0033426c, 0x003346d0, 0x003346de, 0x00334728,
+	0x0033475c, 0x003347ac, 0x003347b2, 0x00334a08,
+	0x0033536e, 0x0033537e, 0x0033539a, 0x00352794,
+	0x00358cf0, 0x0035d680, 0x0035d998, 0x00368f22,
+	0x0036a488, 0x0036a874,
+};
+
+// Returns true if the trap fully handled this PC and the instruction at it
+// must be skipped -- i.e. the `continue` of the original inline switch.
+// Returning false means "fall through to normal execution", which is what
+// every switch-level `break` below does by reaching the end of the function.
+// Guest-RAM writes performed by the bring-up traps.  These go through the
+// address space rather than ram_write(), so they bypass the block cache's store
+// barrier entirely -- and several of them genuinely patch code (the
+// DrvNand_initial stub at 0x2c800, the COMTBL bit fixups, and every byte of the
+// FAPP overlay delivered by the host-file bridge).  Routing them through one
+// place means a new trap cannot silently leave a stale block behind.  The extra
+// invalidation on the ones that only touch data costs nothing measurable; these
+// fire a few thousand times over a whole boot.
+void armm_cpu_device::trap_write_byte(uint32_t addr, uint8_t value)
+{
+	m_program->write_byte(addr, value);
+	invalidate_code_range(addr, 1);
+}
+
+void armm_cpu_device::trap_write_dword(uint32_t addr, uint32_t value)
+{
+	m_program->write_dword(addr, value);
+	invalidate_code_range(addr, 4);
+}
+
+bool armm_cpu_device::pc_trap()
+{
+	// Bring-up instrumentation for the GPM453x FAPP/NAND/filesystem boot
+	// path.  These traps intercept specific host-runtime PCs to substitute
+	// host file I/O and to skip hardware that isn't modelled (AXI DMA, SPU,
+	// PPU vblank ack).  Dispatched as a single switch (rather than a chain
+	// of sequential PC compares) since this runs on every interpreted
+	// instruction once gpm453x_mount_active is set, which is for virtually
+	// the whole session.
+	switch (m_r[15])
+	{
+	case 0x0000a31c:
+		// PPU_waitVBLK.  0x13d650 is a "frame already pending" flag: the
+		// function spins while it is set, then sets it itself and tail-calls
+		// sub_98ac, which is the entire per-frame commit -- sprite DMA,
+		// palette/textplane/sprite register copy, and finally R_PPU_FB_GO.
+		// Only the real PPU vblank ISR clears the flag, and we raise no
+		// periodic PPU interrupt, so the spin never ends on its own.
+		//
+		// Clear the flag instead of returning early.  Forcing a return does
+		// end the spin, but it also skips sub_98ac, so the frame the engine
+		// just built is never handed to the PPU: that is why the composite
+		// only ever ran for the handful of frames pushed directly during
+		// init.  Clearing it lets the guest's own code run unmodified and
+		// supplies exactly the one thing the missing ISR would have.
+		if (gpm453x_mount_active)
+			trap_write_dword(0x0013d650, 0);
+		break;
+
+	case 0x00358cf0:
+		// sub_358CF0 (FAPP generic JSON load utility) - LR at the
+		// File_open trap below is always this function's own return
+		// address (it's the direct caller of File_open), so it can't
+		// distinguish which of the ~87 higher-level call sites is
+		// driving the observed steady per-tick SaveSelectionMenu.json/
+		// save1_record.json read loop.  Log this function's own
+		// caller (its LR) instead - purely observational, does not
+		// alter control flow.
+		if (gpm453x_mount_active)
+		{
+			static unsigned json_load_calls = 0;
+			if (json_load_calls++ < 4096)
+				osd_printf_info("FAPP JSON-LOAD-CALLER lr=%08x\n", m_r[14]);
+		}
+		break;
+
+	case 0x003003a4:
+		// sub_3003A4 ("OurStage::init()" per its own debug string) -
+		// top-level app/stage init: constructs the Frontend/GameControl
+		// object (sub_300F9C -> Frontend_GameControl_init) which loads
+		// the menu's real graphics package ("Applications/Bundle/MENU/
+		// gfx.pkz" via load_gfx_package_bank).  Purely observational:
+		// does this ever run at all during boot?
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP OurStage-init-ENTRY lr=%08x count=%u\n", m_r[14], hits);
+		}
+		break;
+
+	case 0x00368f22:
+		// sub_368F22 - the real event-post backend behind sub_368F18
+		// (the thin >=1000 filter called from the sub_3013B8 message
+		// handler and elsewhere).  Purely observational: are UI/scene
+		// events actually being posted/pumped at all after the initial
+		// boot sequence, or does event flow stop entirely?
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 256)
+				osd_printf_info("FAPP EVENT-POST lr=%08x count=%u\n", m_r[14], hits);
+		}
+		break;
+
+	case 0x00300be4:
+		// load_gfx_package_bank(root, bundle, filename, bank) - IDA-named.
+		// Frontend_GameControl_init calls this unconditionally with
+		// ("Applications/Bundle","MENU","gfx.pkz",1), yet gfx.pkz never
+		// shows up via the File_open host bridge. Purely observational:
+		// does execution actually reach this function at all, and with
+		// what filename/bank (r2=filename ptr, r3=bank)?
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+			{
+				char fname[64];
+				fname[0] = 0;
+				uint32_t fptr = m_r[2];
+				for (unsigned i = 0; i < sizeof(fname) - 1; i++)
+				{
+					uint8_t ch = m_program->read_byte(fptr + i);
+					fname[i] = (char)ch;
+					fname[i + 1] = 0;
+					if (ch == 0)
+						break;
+				}
+				osd_printf_info("FAPP GFX-PKG-LOAD-ENTRY lr=%08x filename=%s bank=%u count=%u\n", m_r[14], fname, m_r[3], hits);
+			}
+		}
+		break;
+
+	case 0x0035d680:
+		// sub_35D680 - dynamic-lookup wrapper that resolves "File_open"
+		// via MEMORY[0x340](name) and calls through the resulting
+		// function pointer, cached at 0x48D988. Used by the
+		// gfx-package resource loader (sub_334198) instead of the
+		// direct static call the JSON loader uses. Purely
+		// observational: is this reached, and what does the cached
+		// resolved pointer at 0x48D988 hold (should end up == the
+		// File_open trap PC 0x63e4 if resolution works correctly)?
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP DYN-FILEOPEN-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D988), hits);
+		}
+		break;
+
+	case 0x0035d998:
+		// sub_35D998 - same dynamic-lookup pattern for "FileSys_getFileSize".
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP DYN-GETFILESIZE-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D9C4), hits);
+		}
+		break;
+
+	case 0x00006664:
+		// FileSys_getFileSize - dynamically resolved (cached at 0x48D9C4),
+		// same low-address syscall-stub region as File_open (0x63e4) and
+		// its siblings (read/write/seek/close/eof/tell at 0x64f8/0x6524/
+		// 0x644c/0x6488/0x64a8/0x658c) but never itself bridged, so it ran
+		// the real firmware's NAND/FTL-metadata-based lookup and always
+		// returned -6 (matching case 0x658c's error sentinel) for files
+		// that only exist via the host filesystem bridge, e.g.
+		// RESOURCE_RCX.BIN - silently aborting gfx-package resource loads.
+		// Calling convention (confirmed via GETFILESIZE-ENTRY-RAW trace):
+		// r0 = guest path string pointer (identical convention to
+		// File_open's r0); r1 = caller-supplied pointer of unknown
+		// purpose (passed through unused here); r2 = address of the
+		// caller's local size variable (from the decompiled
+		// sub_368B50 -> sub_334260(..., v35, &v34) call chain, r2 is
+		// &v34, the actual size the caller consumes); r3 is just the
+		// BLX target register, not a real argument. Return: r0 = 0 on
+		// success (matching the other bridged file primitives' 0/-1
+		// conventions), or 0xfffffffa (-6) on failure, with *r2 left
+		// untouched on failure.
+		if (gpm453x_mount_active)
+		{
+			std::string guest_path;
+			for (unsigned i = 0; i < 512; i++)
+			{
+				char const ch = char(m_program->read_byte(m_r[0] + i));
+				if (!ch)
+					break;
+				guest_path.push_back(ch == '\\' ? '/' : ch);
+			}
+			bool const explicit_drive = guest_path.size() >= 2 && guest_path[1] == ':';
+			bool const asset_drive = explicit_drive && (guest_path[0] == 'A' || guest_path[0] == 'a');
+			bool const save_drive = explicit_drive && (guest_path[0] == 'B' || guest_path[0] == 'b');
+			if (!explicit_drive || asset_drive || save_drive)
+			{
+				std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
+				while (!relative.empty() && relative.front() == '/')
+					relative.erase(relative.begin());
+				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
+				std::string const root = configured_root ? configured_root :
+					"leapland_fs";
+				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
+				std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
+				std::string const overlay_path = overlay + "/" + relative;
+				std::string const source_path = root + "/" + relative;
+				std::string const host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
+				std::error_code ec;
+				uintmax_t const size = std::filesystem::file_size(host_path, ec);
+				static unsigned hits = 0;
+				if (hits++ < 4096)
+					osd_printf_info("FAPP host getfilesize path=%s size=%llu ok=%u\n", host_path, (unsigned long long)size, ec ? 0u : 1u);
+				if (!ec)
+				{
+					trap_write_dword(m_r[2], uint32_t(size));
+					m_r[0] = 0;
+					m_r[15] = m_r[14] & ~1u;
+					return true;
+				}
+				if (relative.find('/') == std::string::npos && !gpm453x_last_pkgz_path.empty())
+				{
+					uint32_t entry_offset = 0, entry_length = 0;
+					if (gpm453x_pkgz_lookup(gpm453x_last_pkgz_path, relative, entry_offset, entry_length))
+					{
+						if (hits <= 4096)
+							osd_printf_info("FAPP host getfilesize pkgz-subentry package=%s name=%s length=%u\n",
+								gpm453x_last_pkgz_path, relative, entry_length);
+						trap_write_dword(m_r[2], entry_length);
+						m_r[0] = 0;
+						m_r[15] = m_r[14] & ~1u;
+						return true;
+					}
+				}
+			}
+		}
+		break;
+
+	case 0x00301024:
+		// Entry of sub_301024, the screen-transition state-machine
+		// dispatcher: constructs a new screen object by type (a2, in
+		// r1) then always activates it via sub_300FE0. Diagnostic-only
+		// trap to confirm at runtime whether/when this chain executes
+		// and with which screen type, since the whole call chain
+		// (sub_301024 -> sub_306180/etc -> sub_305F28 -> sub_36A874 ->
+		// sub_3324F8 -> sub_3312E0 -> sub_343EEC) was only traced
+		// statically via IDA so far.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP SCREEN-FACTORY-ENTRY type=%d count=%u\n", int8_t(m_r[1]), hits);
+		}
+		break;
+
+	case 0x003324f8:
+		// Entry of sub_3324F8, the common "build scene node tree by
+		// resource id" trampoline (calls sub_330D28 then sub_3312E0).
+		// Confirmed via runtime trace that SCREEN-BUILD-ENTRY
+		// (sub_305F28, case 15 of the sub_301024 screen-transition
+		// dispatcher) never fires even though PUPPET_TITLE.geb /
+		// ALL_SPRITE_PAL.geb ARE requested - so the real caller is one
+		// of several OTHER static call sites into this shared
+		// trampoline (sub_36A874's generic widget-add API used by 32
+		// different screen-builders, or the more direct callers
+		// sub_32C664/sub_332530/sub_36B36C/sub_36B460). Logging r14
+		// (direct caller's return address) and r1 (a2, resource/type
+		// id argument) here identifies the real caller unambiguously
+		// at runtime instead of guessing from static xrefs.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 200)
+				osd_printf_info("FAPP NODEBUILD-ENTRY lr=%08x a2=%d count=%u\n", m_r[14], int(m_r[1]), hits);
+		}
+		break;
+
+	case 0x0036a874:
+		// Entry of sub_36A874, the generic 32-call-site "AddWidget" API.
+		// NODEBUILD-ENTRY showed this is the caller feeding sub_3324F8
+		// resource id 296 (PUPPET_TITLE/ALL_SPRITE_PAL) repeatedly, but
+		// sub_36A874 itself does not loop (single call, error path on
+		// failure, no retry) - so the real per-tick retry driver is one
+		// of ITS 32 callers. Logging r14 (caller's return address, i.e.
+		// which of the 32 static call sites) and r3 (a4, the resource id
+		// forwarded to sub_3324F8) here identifies that outer caller.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP ADDWIDGET-ENTRY lr=%08x a4=%d count=%u\n", m_r[14], int(m_r[3]), hits);
+		}
+		break;
+
+	// ------------------------------------------------------------------
+	// sub_3346D0 -- the package index builder.  This is the sole writer of
+	// pkg+0x11C (+284), the field sub_352794 tests before it will even try
+	// to look a name up inside a package.  The firmware log shows resource
+	// creation failing with NO accompanying "GE: cannot find resource"
+	// message, and the only branch of sub_352794 that is silent like that
+	// is the one taken when +284 is zero -- i.e. this builder bailed out.
+	// These traps sit on the exact instructions each bail-out path passes
+	// through, so a run says which one fires instead of us guessing.
+	//
+	// Object layout (offsets as the disassembly uses them):
+	//   +0x000 16-byte header read from the package
+	//   +0x008 entry count      +0x11C stream/handle ("is open")
+	//   +0x124 data start       +0x128 bucket array   +0x12C mode byte
+	//   +0x130 bucket count
+	case 0x00330d28:
+	{
+		// sub_330D28 -- the node-table bounds check every widget lookup funnels
+		// through.  r0 = manager, r1 = index, r2 = slot.  Slot 0 reads the
+		// vector embedded at manager+4; any other slot goes through the pointer
+		// array at manager+0x1c.  Only failing lookups are logged: those are
+		// the ones that become a null node and then a Com_Puppet fatal error.
+		uint32_t begin, end, esz;
+		if (m_r[2])
+		{
+			uint32_t const vec = m_program->read_dword(
+				m_program->read_dword(m_r[0] + 0x1c) + 4 * m_r[2]);
+			begin = m_program->read_dword(vec);
+			esz   = m_program->read_dword(vec + 0x10);
+			end   = m_program->read_dword(vec + 0x14);
+		}
+		else
+		{
+			begin = m_program->read_dword(m_r[0] + 0x04);
+			esz   = m_program->read_dword(m_r[0] + 0x14);
+			end   = m_program->read_dword(m_r[0] + 0x18);
+		}
+		uint32_t const size = esz ? (end - begin) / esz : 0;
+		if (m_r[1] >= size)
+		{
+			static unsigned nd_fail = 0;
+			if (nd_fail++ < 32)
+				osd_printf_info("FAPP NODETBL-MISS mgr=%08x idx=%u slot=%u size=%u lr=%08x\n",
+					m_r[0], m_r[1], m_r[2], size, m_r[14] & ~1);
+		}
+		break;
+	}
+
+	case 0x003007c4:
+	{
+		// WORKAROUND for two uncorrected NAND bit errors in the dump.
+		//
+		// The next instruction parses the firmware-embedded COM stage table
+		// (0x3f2b7c, 0x6627c bytes) into slot 0 of node manager 0x45eafc.
+		// Records are self-describing -- stride = hdr[1] + hdr[4] + 5 dwords --
+		// so a single wrong length field derails the walk and truncates the
+		// table.  Two bytes in this region have a stuck 1 bit:
+		//
+		//   0x0040df88  0x0c -> 0x04   (bit 3)   record hdr[4] (child count)
+		//   0x00415f90  0x4b -> 0x0b   (bit 6)   record hdr[1] (payload dwords)
+		//
+		// With them the walk stops after 1640 records with 74% of the table
+		// unread; without them it consumes exactly 104607/104607 dwords and
+		// yields 6151 records.  Both neighbouring records are byte-identical
+		// in shape, which is what identifies the intended values.
+		//
+		// The dump is "withspare", so the real fix is to apply the ECC the
+		// spare area carries -- the NAND stub currently reads main+spare
+		// straight through with no correction, so every uncorrected flip in
+		// the image reaches the guest.  Until that exists, repair the two
+		// bytes that stop the frontend from building any widget at all.
+		static bool patched = false;
+		if (!patched)
+		{
+			patched = true;
+			static constexpr struct { uint32_t addr; uint8_t bad, good; } fixups[] = {
+				{ 0x0040df88, 0x0c, 0x04 },
+				{ 0x00415f90, 0x4b, 0x0b }
+			};
+			for (auto const &f : fixups)
+			{
+				uint8_t const got = m_program->read_byte(f.addr);
+				if (got == f.bad)
+					trap_write_byte(f.addr, f.good);
+				osd_printf_info("FAPP COMTBL-BITFIX addr=%08x read=%02x expected=%02x %s\n",
+					f.addr, got, f.bad, (got == f.bad) ? "patched" : "left alone");
+			}
+		}
+		break;
+	}
+
+	case 0x003007c8:
+	{
+		// Just after "BL sub_332530" in load_common_gfx_package.  That call
+		// parses the firmware-embedded COM stage table (0x3f2b7c, 0x6627c
+		// bytes) into slot 0 of manager 0x45eafc -- the table every widget id
+		// is looked up in.  Report how many records it actually produced.
+		uint32_t const begin = m_program->read_dword(0x0045eafc + 0x04);
+		uint32_t const esz   = m_program->read_dword(0x0045eafc + 0x14);
+		uint32_t const end   = m_program->read_dword(0x0045eafc + 0x18);
+		osd_printf_info("FAPP COMTBL-LOADED size=%u (begin=%08x end=%08x esz=%u)\n",
+			esz ? (end - begin) / esz : 0, begin, end, esz);
+		break;
+	}
+
+	case 0x00332528:
+	{
+		// sub_3324F8 (node build) bailing out on its "a3 > 15 || a4 > 15"
+		// guard.  R4 holds a3 and R3 a4 at this point.  The caller's LR was
+		// pushed by "PUSH {R4-R6,LR}" and then SP dropped by 0x10, so it
+		// sits at SP+0x1C.
+		static unsigned nb_guard = 0;
+		if (nb_guard++ < 32)
+			osd_printf_info("FAPP NODEBUILD-FAIL-GUARD a3=%d a4=%d caller_lr=%08x\n",
+				m_r[4], m_r[3], m_program->read_dword(m_r[13] + 0x1c) & ~1);
+		break;
+	}
+
+	case 0x0033250e:
+	{
+		// Just after "BL sub_330D28" inside sub_3324F8: r0 == 0 means the
+		// node allocator came back empty, which is the other way this
+		// function returns null.
+		if (!m_r[0])
+		{
+			static unsigned nb_alloc = 0;
+			if (nb_alloc++ < 32)
+				osd_printf_info("FAPP NODEBUILD-FAIL-ALLOC a3=%d a4=%d caller_lr=%08x\n",
+					m_r[4], m_r[5], m_program->read_dword(m_r[13] + 0x1c) & ~1);
+		}
+		break;
+	}
+
+	case 0x0036a488:
+	{
+		// Com_Puppet's fatal-error reporter (sub_36A488): r1 = the "err
+		// case" number.  The firmware's own log prints the case but not
+		// the call site, and 25 different places call this, so log the
+		// return address too -- that is what identifies which check
+		// actually failed.
+		static unsigned puppet_hits = 0;
+		if (puppet_hits++ < 64)
+			osd_printf_info("FAPP PUPPET-ERR case=%d lr=%08x r0=%08x\n",
+				m_r[1], m_r[14] & ~1, m_r[0]);
+		break;
+	}
+
+	// Mode (a3) is 1 for .pkz and 0 for .pkg: .pkz is read through a
+	// decompression stream (sub_33510C/sub_335134), .pkg through raw file
+	// reads (sub_3341BC).  So the 16 bytes the magic test sees for a .pkz
+	// are *decompressed* bytes, which is why the on-disk "PKGz" magic not
+	// matching "JFS2" is not by itself evidence of anything.
+	case 0x003346d0:
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+			{
+				std::string path;
+				for (unsigned i = 0; i < 200; i++)
+				{
+					char const ch = char(m_program->read_byte(m_r[1] + i));
+					if (!ch)
+						break;
+					path.push_back(ch);
+				}
+				osd_printf_info("FAPP PKGOPEN-ENTRY obj=%08x mode=%d already_open=%08x path=%s\n",
+						m_r[0], int(m_r[2]), m_program->read_dword(m_r[0] + 0x11c), path);
+			}
+		}
+		break;
+
+	case 0x0033475c:
+		// Just after "BL sub_33510C" on the .pkz path: r0 is the
+		// decompression-stream open result.  Zero here means the stream
+		// never opened and the builder returns before touching +284.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-STREAM result=%08x\n", m_r[0]);
+		}
+		break;
+
+	case 0x00334728:
+		// "CMP R0,#0x10" after sub_335134: r0 = header bytes read via the
+		// decompression stream (expects 16).
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-HDR-STREAM got=%d want=16\n", int32_t(m_r[0]));
+		}
+		break;
+
+	case 0x003347ac:
+		// "CMP R0,#0x10" after sub_3341BC: same, for the raw .pkg path.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-HDR-RAW got=%d want=16\n", int32_t(m_r[0]));
+		}
+		break;
+
+	case 0x003347b2:
+		// The magic test.  r4 = the package object, and its first 16 bytes
+		// are now whatever the read above produced.  Dump the magic, the
+		// entry count and the bucket count: on the non-JFS2 branch the
+		// bucket count at +0x130 is NOT loaded from the file, so if it is
+		// zero the "v33 % bucket_count" that follows divides by zero.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-MAGIC hdr=%08x %08x %08x %08x buckets=%08x (JFS2=3253464a)\n",
+						m_program->read_dword(m_r[4] + 0),
+						m_program->read_dword(m_r[4] + 4),
+						m_program->read_dword(m_r[4] + 8),
+						m_program->read_dword(m_r[4] + 12),
+						m_program->read_dword(m_r[4] + 0x130));
+		}
+		break;
+
+	case 0x00334a08:
+		// "MOVS R5,#1" -- the one success return.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-OK obj=%08x entries=%08x buckets=%08x\n",
+						m_r[4], m_program->read_dword(m_r[4] + 8),
+						m_program->read_dword(m_r[4] + 0x130));
+		}
+		break;
+
+	case 0x003346de:
+		// "MOVS R5,#0" -- the common failure return.  lr distinguishes the
+		// caller; the branch that reached it is implied by which of the
+		// traps above fired last.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKGOPEN-FAIL obj=%08x lr=%08x\n", m_r[4], m_r[14]);
+		}
+		break;
+
+	// ------------------------------------------------------------------
+	// sub_3352F0 -- one decompressed block of a .pkz stream.  The run shows
+	// the very first 16-byte read through the stream returning -1 while the
+	// raw .pkg path works perfectly, so the fault is inside here.  All three
+	// of its failure paths branch to the same "MOV R0,#-1" epilogue, so trap
+	// each decision point instead to say which one fires:
+	//   0x33536e  after the block seek   (r0 != 0 -> fail)
+	//   0x33537e  after the block read   (r0 != compressed length -> fail)
+	//   0x33539a  after sub_3375C0       (r0 <= 0 -> decompression failed)
+	// r5 points at the 8-byte directory entry (file offset, compressed len).
+	case 0x0033536e:
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKZ-SEEK result=%d entry_off=%08x entry_len=%08x\n",
+						int32_t(m_r[0]), m_program->read_dword(m_r[5]), m_program->read_dword(m_r[5] + 4));
+		}
+		break;
+
+	case 0x0033537e:
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKZ-READ got=%d want=%d\n",
+						int32_t(m_r[0]), int32_t(m_program->read_dword(m_r[5] + 4)));
+		}
+		break;
+
+	case 0x0033539a:
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP PKZ-INFLATE out=%d\n", int32_t(m_r[0]));
+		}
+		break;
+
+	case 0x00352794:
+		// Entry of sub_352794, the resource-name -> data resolver.  It
+		// walks 5 candidate search paths (257-byte strings at
+		// a1 + 1285*a3 + 132) and only falls through to the bare-name
+		// File_open fallback we observe when every candidate is empty.
+		// The firmware log shows "Failed to create resource" WITHOUT the
+		// accompanying "GE: cannot find resource %s from %s" that the
+		// .pkz branch would print, which implies the candidate list is
+		// empty, i.e. no package was ever registered as a search path
+		// for this slot.  Dump the slot, the requested resource name
+		// (*(a2+16)) and all 5 candidates to confirm that directly.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 32)
+			{
+				auto const read_guest_string = [this] (u32 addr)
+				{
+					std::string out;
+					if ((addr >= 0x1000) && (addr < 0x02000000))
+					{
+						for (unsigned i = 0; i < 256; i++)
+						{
+							char const ch = char(m_program->read_byte(addr + i));
+							if (!ch)
+								break;
+							out.push_back(ch);
+						}
+					}
+					return out;
+				};
+				u32 const base = m_r[0];
+				u32 const slot = m_r[2];
+				std::string const wanted = read_guest_string(m_program->read_dword(m_r[1] + 16));
+				osd_printf_info("FAPP RESOLVE-ENTRY slot=%u want=%s\n", slot, wanted);
+				for (unsigned i = 0; i < 5; i++)
+				{
+					u32 const cand = base + (1285 * slot) + 132 + (257 * i);
+					std::string const text = read_guest_string(cand);
+					osd_printf_info("FAPP RESOLVE-CAND [%u] %s\n", i, text.empty() ? "<EMPTY>" : text.c_str());
+				}
+			}
+		}
+		break;
+
+	case 0x00333f84:
+		// The firmware's own printf-style logger (sub_333F84): r0 = the
+		// logger object, r1 = format string, r2/r3 = the first two
+		// varargs.  FAPP emits genuinely useful diagnostics through this
+		// ("GE: cannot find resource %s from %s", "loadResource
+		// rc_table_slot %d ok!", "Error in loadResourceTable.") which
+		// were invisible to every previous bring-up session because
+		// nothing routes guest printf output to the host log.  Render
+		// %s/%d for the two register-passed arguments only; call sites
+		// with more varargs pass them on the stack and none of the
+		// resource-loading messages we care about need them.
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 4096)
+			{
+				auto const read_guest_string = [this] (u32 addr)
+				{
+					std::string out;
+					if ((addr >= 0x1000) && (addr < 0x02000000))
+					{
+						for (unsigned i = 0; i < 256; i++)
+						{
+							char const ch = char(m_program->read_byte(addr + i));
+							if (!ch)
+								break;
+							out.push_back(ch);
+						}
+					}
+					return out;
+				};
+				std::string const format = read_guest_string(m_r[1]);
+				std::string rendered;
+				unsigned arg = 0;
+				for (size_t i = 0; i < format.size(); i++)
+				{
+					if ((format[i] != '%') || ((i + 1) >= format.size()))
+					{
+						rendered.push_back(format[i]);
+						continue;
+					}
+					char const conv = format[++i];
+					if (conv == '%')
+					{
+						rendered.push_back('%');
+					}
+					else if (arg >= 2)
+					{
+						rendered.append("<arg on stack>");
+					}
+					else
+					{
+						u32 const value = arg ? m_r[3] : m_r[2];
+						arg++;
+						if (conv == 's')
+							rendered.append(read_guest_string(value));
+						else
+							rendered.append(std::to_string(int32_t(value)));
+					}
+				}
+				while (!rendered.empty() && ((rendered.back() == '\n') || (rendered.back() == '\r')))
+					rendered.pop_back();
+				osd_printf_info("FAPP FW-LOG %s\n", rendered);
+			}
+		}
+		break;
+
+	case 0x0033426c:
+		// Return address right after sub_334260 -> sub_35D998
+		// ("FileSys_getFileSize") completes for the RESOURCE_RCX.BIN
+		// gfx-package load. Purely observational: did the dynamic
+		// symbol resolution for "FileSys_getFileSize" (cached at
+		// 0x48D9C4) succeed, and what did calling through it return
+		// in r0 (file size, or an error/zero)?
+		if (gpm453x_mount_active)
+		{
+			static unsigned hits = 0;
+			if (hits++ < 64)
+				osd_printf_info("FAPP GETFILESIZE-RETURN r0=%08x resolved_ptr=%08x count=%u\n", m_r[0], m_program->read_dword(0x48D9C4), hits);
+		}
+		break;
+
+	case 0x000063e4:
+		if (gpm453x_mount_active)
+		{
+			std::string guest_path;
+			for (unsigned i = 0; i < 512; i++)
+			{
+				char const ch = char(m_program->read_byte(m_r[0] + i));
+				if (!ch)
+					break;
+				guest_path.push_back(ch == '\\' ? '/' : ch);
+			}
+			static unsigned host_open_attempts = 0;
+			if (host_open_attempts++ < 4096)
+				osd_printf_info("FAPP host open request lr=%08x mode=%u path=%s\n", m_r[14], m_r[1], guest_path);
+			bool const explicit_drive = guest_path.size() >= 2 && guest_path[1] == ':';
+			bool const asset_drive = explicit_drive && (guest_path[0] == 'A' || guest_path[0] == 'a');
+			bool const save_drive = explicit_drive && (guest_path[0] == 'B' || guest_path[0] == 'b');
+			if (!explicit_drive || asset_drive || save_drive)
+			{
+				std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
+				while (!relative.empty() && relative.front() == '/')
+					relative.erase(relative.begin());
+				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
+				std::string const root = configured_root ? configured_root :
+					"leapland_fs";
+				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
+				std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
+				std::string const source_path = root + "/" + relative;
+				std::string const overlay_path = overlay + "/" + relative;
+				unsigned const guest_mode = m_r[1];
+				char const *host_mode = nullptr;
+				switch (guest_mode)
+				{
+					case 1: host_mode = "rb"; break;
+					case 2: host_mode = "wb"; break;
+					case 3: host_mode = "r+b"; break;
+					case 6: host_mode = "ab"; break;
+					case 7: host_mode = "a+b"; break;
+				}
+				std::string host_path;
+				FILE *file = nullptr;
+				bool pkgz_subentry = false;
+				if (host_mode)
+				{
+					if (guest_mode == 1)
+					{
+						// B: is writable profile data and exists only in the overlay.  A:
+						// falls back to the extracted read-only assets when not overridden.
+						host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
+					}
+					else
+					{
+						host_path = overlay_path;
+						std::filesystem::create_directories(std::filesystem::path(host_path).parent_path());
+					}
+					file = std::fopen(host_path.c_str(), host_mode);
+					if (!file && guest_mode == 3)
+						file = std::fopen(host_path.c_str(), "w+b");
+					if (!file && guest_mode == 1 && relative.find('/') == std::string::npos && !gpm453x_last_pkgz_path.empty())
+					{
+						// Bare filename with no path separator, not found as a
+						// literal host file - try resolving it as a named
+						// sub-entry of the most recently opened "PKGz" package
+						// (e.g. "PUPPET_TITLE.geb" inside gfx.pkz).
+						uint32_t entry_offset = 0, entry_length = 0;
+						if (gpm453x_pkgz_lookup(gpm453x_last_pkgz_path, relative, entry_offset, entry_length))
+						{
+							FILE *const pkg_file = std::fopen(gpm453x_last_pkgz_path.c_str(), "rb");
+							if (pkg_file && std::fseek(pkg_file, long(entry_offset), SEEK_SET) == 0)
+							{
+								file = pkg_file;
+								pkgz_subentry = true;
+								host_path = gpm453x_last_pkgz_path + "!" + relative;
+								osd_printf_info("FAPP host open pkgz-subentry package=%s name=%s offset=%u length=%u\n",
+									gpm453x_last_pkgz_path, relative, entry_offset, entry_length);
+							}
+							else if (pkg_file)
+							{
+								std::fclose(pkg_file);
+							}
+						}
+						else
+						{
+							// Lookup miss: the requested name isn't in the most
+							// recently opened package. Diagnostic-only stack scan
+							// to empirically find the per-tick retry driver's
+							// return address (26 static xref candidates into the
+							// generic resource accessor made manual xref-walking
+							// impractical) - dump words near SP that fall inside
+							// the FAPP text range as candidate LR values.
+							static unsigned miss_hits = 0;
+							if (miss_hits++ < 16)
+							{
+								std::string stack_dump;
+								for (unsigned i = 0; i < 64; i++)
+								{
+									uint32_t const word = m_program->read_dword(m_r[13] + i * 4);
+									if (word >= 0x300000 && word < 0x400000)
+									{
+										char buf[24];
+										std::snprintf(buf, sizeof(buf), "%08x ", word);
+										stack_dump += buf;
+									}
+								}
+								osd_printf_info("FAPP pkgz-lookup-miss name=%s sp=%08x candidates=%s\n", relative, m_r[13], stack_dump);
+							}
+						}
+					}
+				}
+				if (file && guest_mode == 1 && !pkgz_subentry)
+				{
+					// Detect (and remember) "PKGz"-format packages as they're
+					// opened, so a subsequent bare-filename open can resolve
+					// against this package's directory (see gpm453x_pkgz_lookup).
+					unsigned char magic[4] = { };
+					if (std::fread(magic, 1, 4, file) == 4 && std::memcmp(magic, "PKGz", 4) == 0)
+						gpm453x_last_pkgz_path = host_path;
+					std::fseek(file, 0, SEEK_SET);
+				}
+				if (file)
+				{
+					bool assigned = false;
+					for (unsigned handle = 0; handle < std::size(gpm453x_host_files); handle++)
+					{
+						if (!gpm453x_host_files[handle])
+						{
+							gpm453x_host_files[handle] = file;
+							m_r[0] = handle;
+							m_r[15] = m_r[14] & ~1u;
+							osd_printf_info("FAPP host open handle=%u mode=%u path=%s\n", handle, guest_mode, host_path);
+							assigned = true;
+							break;
+						}
+					}
+					if (assigned)
+						return true;
+					else
+						std::fclose(file);
+				}
+			}
+		}
+		break;
+
+	case 0x000064f8:
+		if (gpm453x_mount_active && m_r[2] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[2]])
+		{
+			FILE *const file = gpm453x_host_files[m_r[2]];
+			uint32_t const destination = m_r[0];
+			uint32_t const requested = m_r[1];
+			uint32_t transferred = 0;
+			while (transferred < requested)
+			{
+				int const ch = std::fgetc(file);
+				if (ch == EOF)
+					break;
+				trap_write_byte(destination + transferred++, uint8_t(ch));
+			}
+			m_r[0] = transferred;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x00006524:
+		if (gpm453x_mount_active && m_r[2] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[2]])
+		{
+			FILE *const file = gpm453x_host_files[m_r[2]];
+			uint32_t const source = m_r[0];
+			uint32_t const requested = m_r[1];
+			uint32_t transferred = 0;
+			while (transferred < requested &&
+				std::fputc(m_program->read_byte(source + transferred), file) != EOF)
+				transferred++;
+			m_r[0] = transferred;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x0000644c:
+		if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
+		{
+			static constexpr int origin[3] = { SEEK_SET, SEEK_END, SEEK_CUR };
+			m_r[0] = (m_r[2] < std::size(origin) &&
+				std::fseek(gpm453x_host_files[m_r[0]], int32_t(m_r[1]), origin[m_r[2]]) == 0) ? 0 : 0xffffffff;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x00006488:
+		if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
+		{
+			unsigned const handle = m_r[0];
+			std::fclose(gpm453x_host_files[handle]);
+			gpm453x_host_files[handle] = nullptr;
+			m_r[0] = 0;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x000064a8:
+		if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
+		{
+			m_r[0] = std::feof(gpm453x_host_files[m_r[0]]) ? 1 : 0;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x0000658c:
+		if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
+		{
+			long const position = std::ftell(gpm453x_host_files[m_r[0]]);
+			m_r[0] = position < 0 ? 0xfffffffa : uint32_t(position);
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x000216dc:
+		gpm453x_mount_active = true;
+		// The runtime has already completed NAND/FTL initialization before it
+		// mounts the filesystem.  Its second DrvNand_initial call attempts to
+		// rebuild the controller event queue, which real boot firmware would
+		// have left initialized.  Skip only that inner hardware reinitialisation;
+		// the per-drive wrappers must still run because they populate capacity,
+		// partition offsets, and logical-sector translation state.
+		trap_write_byte(0x2c800, 0x00); // MOVS r0,#0
+		trap_write_byte(0x2c801, 0x20);
+		trap_write_byte(0x2c802, 0x70); // BX lr
+		trap_write_byte(0x2c803, 0x47);
+		break;
+
+	case 0x00003aa0:
+		if (m_r[14] == 0x00002eb5 && m_r[2] == 0xffffffff)
+		{
+			// Return pdFALSE so sub_20E8 (AXI DMA wait) fails and sub_273A8
+			// falls through to sub_31250 (CPU memcpy) which actually copies data.
+			// Returning pdTRUE here caused sub_20E8 to claim success without the
+			// AXI DMA hardware (noprw) ever transferring any bytes.  This wait can
+			// occur before the filesystem mount trap becomes active, notably while
+			// the RF task reads its manufacturing-data block.
+			m_r[0] = 0;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		if (gpm453x_mount_active && m_r[14] == 0x0001ed8f && m_r[0] == 0x00700a00)
+		{
+			m_r[0] = 1;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		if (gpm453x_mount_active && m_r[14] == 0x00033cad && m_r[2] == 0xffffffff)
+		{
+			// The SD layer's statically-created mutex is initially empty in this
+			// bootstrap environment even though it has no owner.
+			m_r[0] = 1;
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
+	case 0x0002307c:
+		if (gpm453x_mount_active && m_r[9] < 2 &&
+			m_program->read_dword(m_r[13] + 24) == 0 &&
+			m_program->read_dword(m_r[13] + 28) == 512)
+		{
+			// The retained NAND HAL reports its sector size but loses the cached
+			// capacity when the runtime's unsafe second initialisation is skipped.
+			// Both NAND-backed logical drives are comfortably below this bound; the
+			// filesystem BPB supplies the exact volume size after sector 0 is read.
+			trap_write_dword(m_r[13] + 24, 0x00100000);
+		}
+		break;
+
+	case 0x0001e310:
+		if (gpm453x_mount_active)
+		{
+			// The GPM453x SPU callback at 0x1df24 normally marks boot-audio
+			// playback ready and advances its completion counter.  Until the SPU
+			// is modelled, complete that asynchronous operation when Base_Main
+			// reaches its first wait loop.
+			trap_write_dword(0x00142b7c, 1);
+			trap_write_dword(0x00142b94, 11);
+		}
+		break;
+
+	case 0x0001e3ec:
+		if (gpm453x_mount_active)
+		{
+			// Native NAND/partition/file setup is complete.  The undumped boot
+			// environment would hand off to the FAPP overlay after its boot-audio
+			// sequence; enter the preloaded image instead of the recovery delay.
+			m_r[15] = 0x00300000;
+			return true;
+		}
+		break;
+	}
+
+	return false;
+}
+
 void armm_cpu_device::execute_run()
 {
     // The final three bytes use the normal path, keeping unaligned accesses
     // crossing the end of RAM (or wrapping the address space) out of memcpy.
     m_fast_ram_limit = !debugger_enabled() && m_fast_ram_bytes >= 4 ? m_fast_ram_bytes - 3 : 0;
-	static bool gpm453x_mount_active = false;
-	static FILE *gpm453x_host_files[48] = { };
-	static std::string gpm453x_last_pkgz_path;
 #if ARMM_TRACE
     if (!s_trace_fp)
     {
@@ -766,6 +1800,57 @@ void armm_cpu_device::execute_run()
     }
 #endif
 
+    // The block cache needs the flat RAM window (its compile-time fetch reads
+    // the backing store directly, so decoding ahead of execution cannot have
+    // side effects), and m_fast_ram_limit is already zero whenever the debugger
+    // is attached.  -nodrc selects the plain interpreter in the same binary,
+    // which is both the A/B measurement and the debugging escape hatch.
+    //
+    // Both paths are off unless ARMM_JIT is set in the environment:
+    //   ARMM_JIT=1      block cache plus the native x86-64 back end
+    //   ARMM_JIT=cache  block cache only, executed by execute_block()
+    // On its own the block cache is measurably *slower* than the interpreter
+    // on this workload; it is kept because it is the front end the native back end
+    // compiles from, and because it is the reference the native path is diffed
+    // against.
+    static int const jit_requested = []
+    {
+        char const *const env = std::getenv("ARMM_JIT");
+        if (!env)
+            return 0;
+        if (env[0] == '1')
+            return 2;           // cache + native
+        if (env[0] == 'c')
+            return 1;           // cache only
+        return 0;
+    }();
+    m_jit_enabled = jit_requested != 0 && m_fast_ram_limit != 0 && allow_drc();
+#if ARMM_TRACE
+    m_jit_enabled = false;      // the trace is emitted from the interpreter loop
+#endif
+    m_native_enabled = m_jit_enabled && jit_requested == 2;
+
+    if (m_jit_enabled)
+    {
+        if (m_code_page.empty())
+            m_code_page.resize((m_fast_ram_start + m_fast_ram_bytes + (1u << CODE_PAGE_SHIFT) - 1) >> CODE_PAGE_SHIFT);
+        m_code_page_base = m_code_page.data();
+        if (m_native_enabled)
+        {
+            native_init();
+            if (!m_native_cache)
+                m_native_enabled = false;
+        }
+        execute_run_cached();
+        return;
+    }
+
+    m_code_page_base = nullptr;     // disarms the store barrier
+    execute_run_interpreted();
+}
+
+void armm_cpu_device::execute_run_interpreted()
+{
     while (m_icount > 0)
     {
         check_pending_exceptions();
@@ -796,980 +1881,8 @@ void armm_cpu_device::execute_run()
 
 		debugger_instruction_hook(m_r[15]);
 
-		// Bring-up instrumentation for the GPM453x FAPP/NAND/filesystem boot
-		// path.  These traps intercept specific host-runtime PCs to substitute
-		// host file I/O and to skip hardware that isn't modelled (AXI DMA, SPU,
-		// PPU vblank ack).  Dispatched as a single switch (rather than a chain
-		// of sequential PC compares) since this runs on every interpreted
-		// instruction once gpm453x_mount_active is set, which is for virtually
-		// the whole session.
-		switch (m_r[15])
-		{
-		case 0x0000a31c:
-			// PPU_waitVBLK.  0x13d650 is a "frame already pending" flag: the
-			// function spins while it is set, then sets it itself and tail-calls
-			// sub_98ac, which is the entire per-frame commit -- sprite DMA,
-			// palette/textplane/sprite register copy, and finally R_PPU_FB_GO.
-			// Only the real PPU vblank ISR clears the flag, and we raise no
-			// periodic PPU interrupt, so the spin never ends on its own.
-			//
-			// Clear the flag instead of returning early.  Forcing a return does
-			// end the spin, but it also skips sub_98ac, so the frame the engine
-			// just built is never handed to the PPU: that is why the composite
-			// only ever ran for the handful of frames pushed directly during
-			// init.  Clearing it lets the guest's own code run unmodified and
-			// supplies exactly the one thing the missing ISR would have.
-			if (gpm453x_mount_active)
-				m_program->write_dword(0x0013d650, 0);
-			break;
-
-		case 0x00358cf0:
-			// sub_358CF0 (FAPP generic JSON load utility) - LR at the
-			// File_open trap below is always this function's own return
-			// address (it's the direct caller of File_open), so it can't
-			// distinguish which of the ~87 higher-level call sites is
-			// driving the observed steady per-tick SaveSelectionMenu.json/
-			// save1_record.json read loop.  Log this function's own
-			// caller (its LR) instead - purely observational, does not
-			// alter control flow.
-			if (gpm453x_mount_active)
-			{
-				static unsigned json_load_calls = 0;
-				if (json_load_calls++ < 4096)
-					osd_printf_info("FAPP JSON-LOAD-CALLER lr=%08x\n", m_r[14]);
-			}
-			break;
-
-		case 0x003003a4:
-			// sub_3003A4 ("OurStage::init()" per its own debug string) -
-			// top-level app/stage init: constructs the Frontend/GameControl
-			// object (sub_300F9C -> Frontend_GameControl_init) which loads
-			// the menu's real graphics package ("Applications/Bundle/MENU/
-			// gfx.pkz" via load_gfx_package_bank).  Purely observational:
-			// does this ever run at all during boot?
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP OurStage-init-ENTRY lr=%08x count=%u\n", m_r[14], hits);
-			}
-			break;
-
-		case 0x00368f22:
-			// sub_368F22 - the real event-post backend behind sub_368F18
-			// (the thin >=1000 filter called from the sub_3013B8 message
-			// handler and elsewhere).  Purely observational: are UI/scene
-			// events actually being posted/pumped at all after the initial
-			// boot sequence, or does event flow stop entirely?
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 256)
-					osd_printf_info("FAPP EVENT-POST lr=%08x count=%u\n", m_r[14], hits);
-			}
-			break;
-
-		case 0x00300be4:
-			// load_gfx_package_bank(root, bundle, filename, bank) - IDA-named.
-			// Frontend_GameControl_init calls this unconditionally with
-			// ("Applications/Bundle","MENU","gfx.pkz",1), yet gfx.pkz never
-			// shows up via the File_open host bridge. Purely observational:
-			// does execution actually reach this function at all, and with
-			// what filename/bank (r2=filename ptr, r3=bank)?
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-				{
-					char fname[64];
-					fname[0] = 0;
-					uint32_t fptr = m_r[2];
-					for (unsigned i = 0; i < sizeof(fname) - 1; i++)
-					{
-						uint8_t ch = m_program->read_byte(fptr + i);
-						fname[i] = (char)ch;
-						fname[i + 1] = 0;
-						if (ch == 0)
-							break;
-					}
-					osd_printf_info("FAPP GFX-PKG-LOAD-ENTRY lr=%08x filename=%s bank=%u count=%u\n", m_r[14], fname, m_r[3], hits);
-				}
-			}
-			break;
-
-		case 0x0035d680:
-			// sub_35D680 - dynamic-lookup wrapper that resolves "File_open"
-			// via MEMORY[0x340](name) and calls through the resulting
-			// function pointer, cached at 0x48D988. Used by the
-			// gfx-package resource loader (sub_334198) instead of the
-			// direct static call the JSON loader uses. Purely
-			// observational: is this reached, and what does the cached
-			// resolved pointer at 0x48D988 hold (should end up == the
-			// File_open trap PC 0x63e4 if resolution works correctly)?
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP DYN-FILEOPEN-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D988), hits);
-			}
-			break;
-
-		case 0x0035d998:
-			// sub_35D998 - same dynamic-lookup pattern for "FileSys_getFileSize".
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP DYN-GETFILESIZE-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D9C4), hits);
-			}
-			break;
-
-		case 0x00006664:
-			// FileSys_getFileSize - dynamically resolved (cached at 0x48D9C4),
-			// same low-address syscall-stub region as File_open (0x63e4) and
-			// its siblings (read/write/seek/close/eof/tell at 0x64f8/0x6524/
-			// 0x644c/0x6488/0x64a8/0x658c) but never itself bridged, so it ran
-			// the real firmware's NAND/FTL-metadata-based lookup and always
-			// returned -6 (matching case 0x658c's error sentinel) for files
-			// that only exist via the host filesystem bridge, e.g.
-			// RESOURCE_RCX.BIN - silently aborting gfx-package resource loads.
-			// Calling convention (confirmed via GETFILESIZE-ENTRY-RAW trace):
-			// r0 = guest path string pointer (identical convention to
-			// File_open's r0); r1 = caller-supplied pointer of unknown
-			// purpose (passed through unused here); r2 = address of the
-			// caller's local size variable (from the decompiled
-			// sub_368B50 -> sub_334260(..., v35, &v34) call chain, r2 is
-			// &v34, the actual size the caller consumes); r3 is just the
-			// BLX target register, not a real argument. Return: r0 = 0 on
-			// success (matching the other bridged file primitives' 0/-1
-			// conventions), or 0xfffffffa (-6) on failure, with *r2 left
-			// untouched on failure.
-			if (gpm453x_mount_active)
-			{
-				std::string guest_path;
-				for (unsigned i = 0; i < 512; i++)
-				{
-					char const ch = char(m_program->read_byte(m_r[0] + i));
-					if (!ch)
-						break;
-					guest_path.push_back(ch == '\\' ? '/' : ch);
-				}
-				bool const explicit_drive = guest_path.size() >= 2 && guest_path[1] == ':';
-				bool const asset_drive = explicit_drive && (guest_path[0] == 'A' || guest_path[0] == 'a');
-				bool const save_drive = explicit_drive && (guest_path[0] == 'B' || guest_path[0] == 'b');
-				if (!explicit_drive || asset_drive || save_drive)
-				{
-					std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
-					while (!relative.empty() && relative.front() == '/')
-						relative.erase(relative.begin());
-					char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-					std::string const root = configured_root ? configured_root :
-						"leapland_fs";
-					char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
-					std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
-					std::string const overlay_path = overlay + "/" + relative;
-					std::string const source_path = root + "/" + relative;
-					std::string const host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
-					std::error_code ec;
-					uintmax_t const size = std::filesystem::file_size(host_path, ec);
-					static unsigned hits = 0;
-					if (hits++ < 4096)
-						osd_printf_info("FAPP host getfilesize path=%s size=%llu ok=%u\n", host_path, (unsigned long long)size, ec ? 0u : 1u);
-					if (!ec)
-					{
-						m_program->write_dword(m_r[2], uint32_t(size));
-						m_r[0] = 0;
-						m_r[15] = m_r[14] & ~1u;
-						continue;
-					}
-					if (relative.find('/') == std::string::npos && !gpm453x_last_pkgz_path.empty())
-					{
-						uint32_t entry_offset = 0, entry_length = 0;
-						if (gpm453x_pkgz_lookup(gpm453x_last_pkgz_path, relative, entry_offset, entry_length))
-						{
-							if (hits <= 4096)
-								osd_printf_info("FAPP host getfilesize pkgz-subentry package=%s name=%s length=%u\n",
-									gpm453x_last_pkgz_path, relative, entry_length);
-							m_program->write_dword(m_r[2], entry_length);
-							m_r[0] = 0;
-							m_r[15] = m_r[14] & ~1u;
-							continue;
-						}
-					}
-				}
-			}
-			break;
-
-		case 0x00301024:
-			// Entry of sub_301024, the screen-transition state-machine
-			// dispatcher: constructs a new screen object by type (a2, in
-			// r1) then always activates it via sub_300FE0. Diagnostic-only
-			// trap to confirm at runtime whether/when this chain executes
-			// and with which screen type, since the whole call chain
-			// (sub_301024 -> sub_306180/etc -> sub_305F28 -> sub_36A874 ->
-			// sub_3324F8 -> sub_3312E0 -> sub_343EEC) was only traced
-			// statically via IDA so far.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP SCREEN-FACTORY-ENTRY type=%d count=%u\n", int8_t(m_r[1]), hits);
-			}
-			break;
-
-		case 0x003324f8:
-			// Entry of sub_3324F8, the common "build scene node tree by
-			// resource id" trampoline (calls sub_330D28 then sub_3312E0).
-			// Confirmed via runtime trace that SCREEN-BUILD-ENTRY
-			// (sub_305F28, case 15 of the sub_301024 screen-transition
-			// dispatcher) never fires even though PUPPET_TITLE.geb /
-			// ALL_SPRITE_PAL.geb ARE requested - so the real caller is one
-			// of several OTHER static call sites into this shared
-			// trampoline (sub_36A874's generic widget-add API used by 32
-			// different screen-builders, or the more direct callers
-			// sub_32C664/sub_332530/sub_36B36C/sub_36B460). Logging r14
-			// (direct caller's return address) and r1 (a2, resource/type
-			// id argument) here identifies the real caller unambiguously
-			// at runtime instead of guessing from static xrefs.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 200)
-					osd_printf_info("FAPP NODEBUILD-ENTRY lr=%08x a2=%d count=%u\n", m_r[14], int(m_r[1]), hits);
-			}
-			break;
-
-		case 0x0036a874:
-			// Entry of sub_36A874, the generic 32-call-site "AddWidget" API.
-			// NODEBUILD-ENTRY showed this is the caller feeding sub_3324F8
-			// resource id 296 (PUPPET_TITLE/ALL_SPRITE_PAL) repeatedly, but
-			// sub_36A874 itself does not loop (single call, error path on
-			// failure, no retry) - so the real per-tick retry driver is one
-			// of ITS 32 callers. Logging r14 (caller's return address, i.e.
-			// which of the 32 static call sites) and r3 (a4, the resource id
-			// forwarded to sub_3324F8) here identifies that outer caller.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP ADDWIDGET-ENTRY lr=%08x a4=%d count=%u\n", m_r[14], int(m_r[3]), hits);
-			}
-			break;
-
-		// ------------------------------------------------------------------
-		// sub_3346D0 -- the package index builder.  This is the sole writer of
-		// pkg+0x11C (+284), the field sub_352794 tests before it will even try
-		// to look a name up inside a package.  The firmware log shows resource
-		// creation failing with NO accompanying "GE: cannot find resource"
-		// message, and the only branch of sub_352794 that is silent like that
-		// is the one taken when +284 is zero -- i.e. this builder bailed out.
-		// These traps sit on the exact instructions each bail-out path passes
-		// through, so a run says which one fires instead of us guessing.
-		//
-		// Object layout (offsets as the disassembly uses them):
-		//   +0x000 16-byte header read from the package
-		//   +0x008 entry count      +0x11C stream/handle ("is open")
-		//   +0x124 data start       +0x128 bucket array   +0x12C mode byte
-		//   +0x130 bucket count
-		case 0x00330d28:
-		{
-			// sub_330D28 -- the node-table bounds check every widget lookup funnels
-			// through.  r0 = manager, r1 = index, r2 = slot.  Slot 0 reads the
-			// vector embedded at manager+4; any other slot goes through the pointer
-			// array at manager+0x1c.  Only failing lookups are logged: those are
-			// the ones that become a null node and then a Com_Puppet fatal error.
-			uint32_t begin, end, esz;
-			if (m_r[2])
-			{
-				uint32_t const vec = m_program->read_dword(
-					m_program->read_dword(m_r[0] + 0x1c) + 4 * m_r[2]);
-				begin = m_program->read_dword(vec);
-				esz   = m_program->read_dword(vec + 0x10);
-				end   = m_program->read_dword(vec + 0x14);
-			}
-			else
-			{
-				begin = m_program->read_dword(m_r[0] + 0x04);
-				esz   = m_program->read_dword(m_r[0] + 0x14);
-				end   = m_program->read_dword(m_r[0] + 0x18);
-			}
-			uint32_t const size = esz ? (end - begin) / esz : 0;
-			if (m_r[1] >= size)
-			{
-				static unsigned nd_fail = 0;
-				if (nd_fail++ < 32)
-					osd_printf_info("FAPP NODETBL-MISS mgr=%08x idx=%u slot=%u size=%u lr=%08x\n",
-						m_r[0], m_r[1], m_r[2], size, m_r[14] & ~1);
-			}
-			break;
-		}
-
-		case 0x003007c4:
-		{
-			// WORKAROUND for two uncorrected NAND bit errors in the dump.
-			//
-			// The next instruction parses the firmware-embedded COM stage table
-			// (0x3f2b7c, 0x6627c bytes) into slot 0 of node manager 0x45eafc.
-			// Records are self-describing -- stride = hdr[1] + hdr[4] + 5 dwords --
-			// so a single wrong length field derails the walk and truncates the
-			// table.  Two bytes in this region have a stuck 1 bit:
-			//
-			//   0x0040df88  0x0c -> 0x04   (bit 3)   record hdr[4] (child count)
-			//   0x00415f90  0x4b -> 0x0b   (bit 6)   record hdr[1] (payload dwords)
-			//
-			// With them the walk stops after 1640 records with 74% of the table
-			// unread; without them it consumes exactly 104607/104607 dwords and
-			// yields 6151 records.  Both neighbouring records are byte-identical
-			// in shape, which is what identifies the intended values.
-			//
-			// The dump is "withspare", so the real fix is to apply the ECC the
-			// spare area carries -- the NAND stub currently reads main+spare
-			// straight through with no correction, so every uncorrected flip in
-			// the image reaches the guest.  Until that exists, repair the two
-			// bytes that stop the frontend from building any widget at all.
-			static bool patched = false;
-			if (!patched)
-			{
-				patched = true;
-				static constexpr struct { uint32_t addr; uint8_t bad, good; } fixups[] = {
-					{ 0x0040df88, 0x0c, 0x04 },
-					{ 0x00415f90, 0x4b, 0x0b }
-				};
-				for (auto const &f : fixups)
-				{
-					uint8_t const got = m_program->read_byte(f.addr);
-					if (got == f.bad)
-						m_program->write_byte(f.addr, f.good);
-					osd_printf_info("FAPP COMTBL-BITFIX addr=%08x read=%02x expected=%02x %s\n",
-						f.addr, got, f.bad, (got == f.bad) ? "patched" : "left alone");
-				}
-			}
-			break;
-		}
-
-		case 0x003007c8:
-		{
-			// Just after "BL sub_332530" in load_common_gfx_package.  That call
-			// parses the firmware-embedded COM stage table (0x3f2b7c, 0x6627c
-			// bytes) into slot 0 of manager 0x45eafc -- the table every widget id
-			// is looked up in.  Report how many records it actually produced.
-			uint32_t const begin = m_program->read_dword(0x0045eafc + 0x04);
-			uint32_t const esz   = m_program->read_dword(0x0045eafc + 0x14);
-			uint32_t const end   = m_program->read_dword(0x0045eafc + 0x18);
-			osd_printf_info("FAPP COMTBL-LOADED size=%u (begin=%08x end=%08x esz=%u)\n",
-				esz ? (end - begin) / esz : 0, begin, end, esz);
-			break;
-		}
-
-		case 0x00332528:
-		{
-			// sub_3324F8 (node build) bailing out on its "a3 > 15 || a4 > 15"
-			// guard.  R4 holds a3 and R3 a4 at this point.  The caller's LR was
-			// pushed by "PUSH {R4-R6,LR}" and then SP dropped by 0x10, so it
-			// sits at SP+0x1C.
-			static unsigned nb_guard = 0;
-			if (nb_guard++ < 32)
-				osd_printf_info("FAPP NODEBUILD-FAIL-GUARD a3=%d a4=%d caller_lr=%08x\n",
-					m_r[4], m_r[3], m_program->read_dword(m_r[13] + 0x1c) & ~1);
-			break;
-		}
-
-		case 0x0033250e:
-		{
-			// Just after "BL sub_330D28" inside sub_3324F8: r0 == 0 means the
-			// node allocator came back empty, which is the other way this
-			// function returns null.
-			if (!m_r[0])
-			{
-				static unsigned nb_alloc = 0;
-				if (nb_alloc++ < 32)
-					osd_printf_info("FAPP NODEBUILD-FAIL-ALLOC a3=%d a4=%d caller_lr=%08x\n",
-						m_r[4], m_r[5], m_program->read_dword(m_r[13] + 0x1c) & ~1);
-			}
-			break;
-		}
-
-		case 0x0036a488:
-		{
-			// Com_Puppet's fatal-error reporter (sub_36A488): r1 = the "err
-			// case" number.  The firmware's own log prints the case but not
-			// the call site, and 25 different places call this, so log the
-			// return address too -- that is what identifies which check
-			// actually failed.
-			static unsigned puppet_hits = 0;
-			if (puppet_hits++ < 64)
-				osd_printf_info("FAPP PUPPET-ERR case=%d lr=%08x r0=%08x\n",
-					m_r[1], m_r[14] & ~1, m_r[0]);
-			break;
-		}
-
-		// Mode (a3) is 1 for .pkz and 0 for .pkg: .pkz is read through a
-		// decompression stream (sub_33510C/sub_335134), .pkg through raw file
-		// reads (sub_3341BC).  So the 16 bytes the magic test sees for a .pkz
-		// are *decompressed* bytes, which is why the on-disk "PKGz" magic not
-		// matching "JFS2" is not by itself evidence of anything.
-		case 0x003346d0:
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-				{
-					std::string path;
-					for (unsigned i = 0; i < 200; i++)
-					{
-						char const ch = char(m_program->read_byte(m_r[1] + i));
-						if (!ch)
-							break;
-						path.push_back(ch);
-					}
-					osd_printf_info("FAPP PKGOPEN-ENTRY obj=%08x mode=%d already_open=%08x path=%s\n",
-							m_r[0], int(m_r[2]), m_program->read_dword(m_r[0] + 0x11c), path);
-				}
-			}
-			break;
-
-		case 0x0033475c:
-			// Just after "BL sub_33510C" on the .pkz path: r0 is the
-			// decompression-stream open result.  Zero here means the stream
-			// never opened and the builder returns before touching +284.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-STREAM result=%08x\n", m_r[0]);
-			}
-			break;
-
-		case 0x00334728:
-			// "CMP R0,#0x10" after sub_335134: r0 = header bytes read via the
-			// decompression stream (expects 16).
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-HDR-STREAM got=%d want=16\n", int32_t(m_r[0]));
-			}
-			break;
-
-		case 0x003347ac:
-			// "CMP R0,#0x10" after sub_3341BC: same, for the raw .pkg path.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-HDR-RAW got=%d want=16\n", int32_t(m_r[0]));
-			}
-			break;
-
-		case 0x003347b2:
-			// The magic test.  r4 = the package object, and its first 16 bytes
-			// are now whatever the read above produced.  Dump the magic, the
-			// entry count and the bucket count: on the non-JFS2 branch the
-			// bucket count at +0x130 is NOT loaded from the file, so if it is
-			// zero the "v33 % bucket_count" that follows divides by zero.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-MAGIC hdr=%08x %08x %08x %08x buckets=%08x (JFS2=3253464a)\n",
-							m_program->read_dword(m_r[4] + 0),
-							m_program->read_dword(m_r[4] + 4),
-							m_program->read_dword(m_r[4] + 8),
-							m_program->read_dword(m_r[4] + 12),
-							m_program->read_dword(m_r[4] + 0x130));
-			}
-			break;
-
-		case 0x00334a08:
-			// "MOVS R5,#1" -- the one success return.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-OK obj=%08x entries=%08x buckets=%08x\n",
-							m_r[4], m_program->read_dword(m_r[4] + 8),
-							m_program->read_dword(m_r[4] + 0x130));
-			}
-			break;
-
-		case 0x003346de:
-			// "MOVS R5,#0" -- the common failure return.  lr distinguishes the
-			// caller; the branch that reached it is implied by which of the
-			// traps above fired last.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKGOPEN-FAIL obj=%08x lr=%08x\n", m_r[4], m_r[14]);
-			}
-			break;
-
-		// ------------------------------------------------------------------
-		// sub_3352F0 -- one decompressed block of a .pkz stream.  The run shows
-		// the very first 16-byte read through the stream returning -1 while the
-		// raw .pkg path works perfectly, so the fault is inside here.  All three
-		// of its failure paths branch to the same "MOV R0,#-1" epilogue, so trap
-		// each decision point instead to say which one fires:
-		//   0x33536e  after the block seek   (r0 != 0 -> fail)
-		//   0x33537e  after the block read   (r0 != compressed length -> fail)
-		//   0x33539a  after sub_3375C0       (r0 <= 0 -> decompression failed)
-		// r5 points at the 8-byte directory entry (file offset, compressed len).
-		case 0x0033536e:
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKZ-SEEK result=%d entry_off=%08x entry_len=%08x\n",
-							int32_t(m_r[0]), m_program->read_dword(m_r[5]), m_program->read_dword(m_r[5] + 4));
-			}
-			break;
-
-		case 0x0033537e:
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKZ-READ got=%d want=%d\n",
-							int32_t(m_r[0]), int32_t(m_program->read_dword(m_r[5] + 4)));
-			}
-			break;
-
-		case 0x0033539a:
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP PKZ-INFLATE out=%d\n", int32_t(m_r[0]));
-			}
-			break;
-
-		case 0x00352794:
-			// Entry of sub_352794, the resource-name -> data resolver.  It
-			// walks 5 candidate search paths (257-byte strings at
-			// a1 + 1285*a3 + 132) and only falls through to the bare-name
-			// File_open fallback we observe when every candidate is empty.
-			// The firmware log shows "Failed to create resource" WITHOUT the
-			// accompanying "GE: cannot find resource %s from %s" that the
-			// .pkz branch would print, which implies the candidate list is
-			// empty, i.e. no package was ever registered as a search path
-			// for this slot.  Dump the slot, the requested resource name
-			// (*(a2+16)) and all 5 candidates to confirm that directly.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 32)
-				{
-					auto const read_guest_string = [this] (u32 addr)
-					{
-						std::string out;
-						if ((addr >= 0x1000) && (addr < 0x02000000))
-						{
-							for (unsigned i = 0; i < 256; i++)
-							{
-								char const ch = char(m_program->read_byte(addr + i));
-								if (!ch)
-									break;
-								out.push_back(ch);
-							}
-						}
-						return out;
-					};
-					u32 const base = m_r[0];
-					u32 const slot = m_r[2];
-					std::string const wanted = read_guest_string(m_program->read_dword(m_r[1] + 16));
-					osd_printf_info("FAPP RESOLVE-ENTRY slot=%u want=%s\n", slot, wanted);
-					for (unsigned i = 0; i < 5; i++)
-					{
-						u32 const cand = base + (1285 * slot) + 132 + (257 * i);
-						std::string const text = read_guest_string(cand);
-						osd_printf_info("FAPP RESOLVE-CAND [%u] %s\n", i, text.empty() ? "<EMPTY>" : text.c_str());
-					}
-				}
-			}
-			break;
-
-		case 0x00333f84:
-			// The firmware's own printf-style logger (sub_333F84): r0 = the
-			// logger object, r1 = format string, r2/r3 = the first two
-			// varargs.  FAPP emits genuinely useful diagnostics through this
-			// ("GE: cannot find resource %s from %s", "loadResource
-			// rc_table_slot %d ok!", "Error in loadResourceTable.") which
-			// were invisible to every previous bring-up session because
-			// nothing routes guest printf output to the host log.  Render
-			// %s/%d for the two register-passed arguments only; call sites
-			// with more varargs pass them on the stack and none of the
-			// resource-loading messages we care about need them.
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 4096)
-				{
-					auto const read_guest_string = [this] (u32 addr)
-					{
-						std::string out;
-						if ((addr >= 0x1000) && (addr < 0x02000000))
-						{
-							for (unsigned i = 0; i < 256; i++)
-							{
-								char const ch = char(m_program->read_byte(addr + i));
-								if (!ch)
-									break;
-								out.push_back(ch);
-							}
-						}
-						return out;
-					};
-					std::string const format = read_guest_string(m_r[1]);
-					std::string rendered;
-					unsigned arg = 0;
-					for (size_t i = 0; i < format.size(); i++)
-					{
-						if ((format[i] != '%') || ((i + 1) >= format.size()))
-						{
-							rendered.push_back(format[i]);
-							continue;
-						}
-						char const conv = format[++i];
-						if (conv == '%')
-						{
-							rendered.push_back('%');
-						}
-						else if (arg >= 2)
-						{
-							rendered.append("<arg on stack>");
-						}
-						else
-						{
-							u32 const value = arg ? m_r[3] : m_r[2];
-							arg++;
-							if (conv == 's')
-								rendered.append(read_guest_string(value));
-							else
-								rendered.append(std::to_string(int32_t(value)));
-						}
-					}
-					while (!rendered.empty() && ((rendered.back() == '\n') || (rendered.back() == '\r')))
-						rendered.pop_back();
-					osd_printf_info("FAPP FW-LOG %s\n", rendered);
-				}
-			}
-			break;
-
-		case 0x0033426c:
-			// Return address right after sub_334260 -> sub_35D998
-			// ("FileSys_getFileSize") completes for the RESOURCE_RCX.BIN
-			// gfx-package load. Purely observational: did the dynamic
-			// symbol resolution for "FileSys_getFileSize" (cached at
-			// 0x48D9C4) succeed, and what did calling through it return
-			// in r0 (file size, or an error/zero)?
-			if (gpm453x_mount_active)
-			{
-				static unsigned hits = 0;
-				if (hits++ < 64)
-					osd_printf_info("FAPP GETFILESIZE-RETURN r0=%08x resolved_ptr=%08x count=%u\n", m_r[0], m_program->read_dword(0x48D9C4), hits);
-			}
-			break;
-
-		case 0x000063e4:
-			if (gpm453x_mount_active)
-			{
-				std::string guest_path;
-				for (unsigned i = 0; i < 512; i++)
-				{
-					char const ch = char(m_program->read_byte(m_r[0] + i));
-					if (!ch)
-						break;
-					guest_path.push_back(ch == '\\' ? '/' : ch);
-				}
-				static unsigned host_open_attempts = 0;
-				if (host_open_attempts++ < 4096)
-					osd_printf_info("FAPP host open request lr=%08x mode=%u path=%s\n", m_r[14], m_r[1], guest_path);
-				bool const explicit_drive = guest_path.size() >= 2 && guest_path[1] == ':';
-				bool const asset_drive = explicit_drive && (guest_path[0] == 'A' || guest_path[0] == 'a');
-				bool const save_drive = explicit_drive && (guest_path[0] == 'B' || guest_path[0] == 'b');
-				if (!explicit_drive || asset_drive || save_drive)
-				{
-					std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
-					while (!relative.empty() && relative.front() == '/')
-						relative.erase(relative.begin());
-					char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-					std::string const root = configured_root ? configured_root :
-						"leapland_fs";
-					char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
-					std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
-					std::string const source_path = root + "/" + relative;
-					std::string const overlay_path = overlay + "/" + relative;
-					unsigned const guest_mode = m_r[1];
-					char const *host_mode = nullptr;
-					switch (guest_mode)
-					{
-						case 1: host_mode = "rb"; break;
-						case 2: host_mode = "wb"; break;
-						case 3: host_mode = "r+b"; break;
-						case 6: host_mode = "ab"; break;
-						case 7: host_mode = "a+b"; break;
-					}
-					std::string host_path;
-					FILE *file = nullptr;
-					bool pkgz_subentry = false;
-					if (host_mode)
-					{
-						if (guest_mode == 1)
-						{
-							// B: is writable profile data and exists only in the overlay.  A:
-							// falls back to the extracted read-only assets when not overridden.
-							host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
-						}
-						else
-						{
-							host_path = overlay_path;
-							std::filesystem::create_directories(std::filesystem::path(host_path).parent_path());
-						}
-						file = std::fopen(host_path.c_str(), host_mode);
-						if (!file && guest_mode == 3)
-							file = std::fopen(host_path.c_str(), "w+b");
-						if (!file && guest_mode == 1 && relative.find('/') == std::string::npos && !gpm453x_last_pkgz_path.empty())
-						{
-							// Bare filename with no path separator, not found as a
-							// literal host file - try resolving it as a named
-							// sub-entry of the most recently opened "PKGz" package
-							// (e.g. "PUPPET_TITLE.geb" inside gfx.pkz).
-							uint32_t entry_offset = 0, entry_length = 0;
-							if (gpm453x_pkgz_lookup(gpm453x_last_pkgz_path, relative, entry_offset, entry_length))
-							{
-								FILE *const pkg_file = std::fopen(gpm453x_last_pkgz_path.c_str(), "rb");
-								if (pkg_file && std::fseek(pkg_file, long(entry_offset), SEEK_SET) == 0)
-								{
-									file = pkg_file;
-									pkgz_subentry = true;
-									host_path = gpm453x_last_pkgz_path + "!" + relative;
-									osd_printf_info("FAPP host open pkgz-subentry package=%s name=%s offset=%u length=%u\n",
-										gpm453x_last_pkgz_path, relative, entry_offset, entry_length);
-								}
-								else if (pkg_file)
-								{
-									std::fclose(pkg_file);
-								}
-							}
-							else
-							{
-								// Lookup miss: the requested name isn't in the most
-								// recently opened package. Diagnostic-only stack scan
-								// to empirically find the per-tick retry driver's
-								// return address (26 static xref candidates into the
-								// generic resource accessor made manual xref-walking
-								// impractical) - dump words near SP that fall inside
-								// the FAPP text range as candidate LR values.
-								static unsigned miss_hits = 0;
-								if (miss_hits++ < 16)
-								{
-									std::string stack_dump;
-									for (unsigned i = 0; i < 64; i++)
-									{
-										uint32_t const word = m_program->read_dword(m_r[13] + i * 4);
-										if (word >= 0x300000 && word < 0x400000)
-										{
-											char buf[24];
-											std::snprintf(buf, sizeof(buf), "%08x ", word);
-											stack_dump += buf;
-										}
-									}
-									osd_printf_info("FAPP pkgz-lookup-miss name=%s sp=%08x candidates=%s\n", relative, m_r[13], stack_dump);
-								}
-							}
-						}
-					}
-					if (file && guest_mode == 1 && !pkgz_subentry)
-					{
-						// Detect (and remember) "PKGz"-format packages as they're
-						// opened, so a subsequent bare-filename open can resolve
-						// against this package's directory (see gpm453x_pkgz_lookup).
-						unsigned char magic[4] = { };
-						if (std::fread(magic, 1, 4, file) == 4 && std::memcmp(magic, "PKGz", 4) == 0)
-							gpm453x_last_pkgz_path = host_path;
-						std::fseek(file, 0, SEEK_SET);
-					}
-					if (file)
-					{
-						bool assigned = false;
-						for (unsigned handle = 0; handle < std::size(gpm453x_host_files); handle++)
-						{
-							if (!gpm453x_host_files[handle])
-							{
-								gpm453x_host_files[handle] = file;
-								m_r[0] = handle;
-								m_r[15] = m_r[14] & ~1u;
-								osd_printf_info("FAPP host open handle=%u mode=%u path=%s\n", handle, guest_mode, host_path);
-								assigned = true;
-								break;
-							}
-						}
-						if (assigned)
-							continue;
-						else
-							std::fclose(file);
-					}
-				}
-			}
-			break;
-
-		case 0x000064f8:
-			if (gpm453x_mount_active && m_r[2] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[2]])
-			{
-				FILE *const file = gpm453x_host_files[m_r[2]];
-				uint32_t const destination = m_r[0];
-				uint32_t const requested = m_r[1];
-				uint32_t transferred = 0;
-				while (transferred < requested)
-				{
-					int const ch = std::fgetc(file);
-					if (ch == EOF)
-						break;
-					m_program->write_byte(destination + transferred++, uint8_t(ch));
-				}
-				m_r[0] = transferred;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x00006524:
-			if (gpm453x_mount_active && m_r[2] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[2]])
-			{
-				FILE *const file = gpm453x_host_files[m_r[2]];
-				uint32_t const source = m_r[0];
-				uint32_t const requested = m_r[1];
-				uint32_t transferred = 0;
-				while (transferred < requested &&
-					std::fputc(m_program->read_byte(source + transferred), file) != EOF)
-					transferred++;
-				m_r[0] = transferred;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x0000644c:
-			if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
-			{
-				static constexpr int origin[3] = { SEEK_SET, SEEK_END, SEEK_CUR };
-				m_r[0] = (m_r[2] < std::size(origin) &&
-					std::fseek(gpm453x_host_files[m_r[0]], int32_t(m_r[1]), origin[m_r[2]]) == 0) ? 0 : 0xffffffff;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x00006488:
-			if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
-			{
-				unsigned const handle = m_r[0];
-				std::fclose(gpm453x_host_files[handle]);
-				gpm453x_host_files[handle] = nullptr;
-				m_r[0] = 0;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x000064a8:
-			if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
-			{
-				m_r[0] = std::feof(gpm453x_host_files[m_r[0]]) ? 1 : 0;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x0000658c:
-			if (gpm453x_mount_active && m_r[0] < std::size(gpm453x_host_files) && gpm453x_host_files[m_r[0]])
-			{
-				long const position = std::ftell(gpm453x_host_files[m_r[0]]);
-				m_r[0] = position < 0 ? 0xfffffffa : uint32_t(position);
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x000216dc:
-			gpm453x_mount_active = true;
-			// The runtime has already completed NAND/FTL initialization before it
-			// mounts the filesystem.  Its second DrvNand_initial call attempts to
-			// rebuild the controller event queue, which real boot firmware would
-			// have left initialized.  Skip only that inner hardware reinitialisation;
-			// the per-drive wrappers must still run because they populate capacity,
-			// partition offsets, and logical-sector translation state.
-			m_program->write_byte(0x2c800, 0x00); // MOVS r0,#0
-			m_program->write_byte(0x2c801, 0x20);
-			m_program->write_byte(0x2c802, 0x70); // BX lr
-			m_program->write_byte(0x2c803, 0x47);
-			break;
-
-		case 0x00003aa0:
-			if (m_r[14] == 0x00002eb5 && m_r[2] == 0xffffffff)
-			{
-				// Return pdFALSE so sub_20E8 (AXI DMA wait) fails and sub_273A8
-				// falls through to sub_31250 (CPU memcpy) which actually copies data.
-				// Returning pdTRUE here caused sub_20E8 to claim success without the
-				// AXI DMA hardware (noprw) ever transferring any bytes.  This wait can
-				// occur before the filesystem mount trap becomes active, notably while
-				// the RF task reads its manufacturing-data block.
-				m_r[0] = 0;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			if (gpm453x_mount_active && m_r[14] == 0x0001ed8f && m_r[0] == 0x00700a00)
-			{
-				m_r[0] = 1;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			if (gpm453x_mount_active && m_r[14] == 0x00033cad && m_r[2] == 0xffffffff)
-			{
-				// The SD layer's statically-created mutex is initially empty in this
-				// bootstrap environment even though it has no owner.
-				m_r[0] = 1;
-				m_r[15] = m_r[14] & ~1u;
-				continue;
-			}
-			break;
-
-		case 0x0002307c:
-			if (gpm453x_mount_active && m_r[9] < 2 &&
-				m_program->read_dword(m_r[13] + 24) == 0 &&
-				m_program->read_dword(m_r[13] + 28) == 512)
-			{
-				// The retained NAND HAL reports its sector size but loses the cached
-				// capacity when the runtime's unsafe second initialisation is skipped.
-				// Both NAND-backed logical drives are comfortably below this bound; the
-				// filesystem BPB supplies the exact volume size after sector 0 is read.
-				m_program->write_dword(m_r[13] + 24, 0x00100000);
-			}
-			break;
-
-		case 0x0001e310:
-			if (gpm453x_mount_active)
-			{
-				// The GPM453x SPU callback at 0x1df24 normally marks boot-audio
-				// playback ready and advances its completion counter.  Until the SPU
-				// is modelled, complete that asynchronous operation when Base_Main
-				// reaches its first wait loop.
-				m_program->write_dword(0x00142b7c, 1);
-				m_program->write_dword(0x00142b94, 11);
-			}
-			break;
-
-		case 0x0001e3ec:
-			if (gpm453x_mount_active)
-			{
-				// Native NAND/partition/file setup is complete.  The undumped boot
-				// environment would hand off to the FAPP overlay after its boot-audio
-				// sequence; enter the preloaded image instead of the recovery delay.
-				m_r[15] = 0x00300000;
-				continue;
-			}
-			break;
-		}
+		if (pc_trap())
+			continue;
 
         // Some embedded production builds retain their formatted debug output
         // path but replace the board-specific character sink with a null stub.
