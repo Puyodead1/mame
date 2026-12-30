@@ -22,9 +22,13 @@
 #include "emu.h"
 
 #include "cpu/armcortex/armm.h"
+#include "machine/i2chle.h"
 
 #include "screen.h"
 #include "speaker.h"
+
+
+DECLARE_DEVICE_TYPE(GPM453X_DISPLAY_EDID, device_t)
 
 
 namespace {
@@ -43,6 +47,41 @@ inline void ppu_mem_write32(uint8_t *p, uint32_t data, uint32_t mem_mask)
 	p[3] = uint8_t(v >> 24);
 }
 
+// The attached television, as far as the DDC channel of the HDMI port shows it: a
+// generic 1280x720 60Hz display.  Not dumped from real hardware.  The US firmware
+// waits at startup until it has read a valid EDID.
+class gpm453x_display_edid_device : public device_t, public i2c_hle_interface
+{
+public:
+	gpm453x_display_edid_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+
+protected:
+	virtual void device_start() override ATTR_COLD { }
+	virtual uint8_t read_data(uint16_t offset) override { return s_edid[offset & 0x7f]; }
+	virtual const char *get_tag() override { return tag(); }
+
+private:
+	static const uint8_t s_edid[128];
+};
+
+const uint8_t gpm453x_display_edid_device::s_edid[128] =
+{
+	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x34, 0x2d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x1f, 0x01, 0x03, 0x80, 0x00, 0x00, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+	0x0f, 0x50, 0x54, 0x20, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28,
+	0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x3b, 0x3d, 0x2c,
+	0x2e, 0x08, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x4d,
+	0x41, 0x4d, 0x45, 0x20, 0x37, 0x32, 0x30, 0x70, 0x0a, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc2,
+};
+
+gpm453x_display_edid_device::gpm453x_display_edid_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
+	device_t(mconfig, GPM453X_DISPLAY_EDID, tag, owner, clock),
+	i2c_hle_interface(mconfig, *this, 0x50)
+{
+}
+
 class generalplus_gpm453x_game_state : public driver_device
 {
 public:
@@ -50,12 +89,14 @@ public:
 		driver_device(mconfig, type, tag),
 		m_maincpu(*this, "maincpu"),
 		m_screen(*this, "screen"),
+		m_edid(*this, "edid"),
 		m_joy(*this, "JOY")
 	{ }
 
 	void gpm453x(machine_config &config) ATTR_COLD;
 
 	void init_gpm453x();
+	void init_leaplandu();
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -65,6 +106,7 @@ protected:
 
 	required_device<armm_cpu_device> m_maincpu;
 	required_device<screen_device> m_screen;
+	required_device<gpm453x_display_edid_device> m_edid;
 	required_ioport m_joy;
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
@@ -122,6 +164,21 @@ private:
 	void     dma_trigger_w(uint32_t data);
 
 	std::vector<uint8_t> m_strippedrom;
+
+	// Addresses that depend on the firmware build
+	struct firmware_layout
+	{
+		uint32_t runtime_size;
+		uint32_t fapp_src;          // offset in the data-only NAND image
+		uint32_t fapp_size;
+		uint32_t bch_ok;            // BCH status getter
+		uint32_t nand_lock;
+		uint32_t framebuffer_table;
+		uint32_t current_buffer_index;
+	};
+	static constexpr firmware_layout LAYOUT_UK = { 0x12a600, 0x7d90000, 0x15996c, 0x2fbf8, 0x2731c, 0x13d6a0, 0x13d608 };
+	static constexpr firmware_layout LAYOUT_US = { 0x12be00, 0x7bc7000, 0x159cac, 0x30254, 0x27978, 0x13ed24, 0x13ec8c };
+	firmware_layout const *m_layout = &LAYOUT_UK;
 	uint8_t *m_ram = nullptr;
 
 	// Raw NAND image (main + spare interleaved, 0x1100 bytes per page)
@@ -159,11 +216,15 @@ private:
 	uint8_t  m_spi_ctrl = 0;
 	uint8_t  m_spi_status_reg = 0;
 
-	// SPI1 (0xC00A0000) — the RF joypad module.  Register-probe transactions
-	// during module init are 3 bytes, full-duplex interleaved.
-	uint8_t  m_spi1_cmd    = 0; // first TX byte (register | R/W bit)
-	int      m_spi1_tx_pos = 0; // TX write counter within transaction (0..2, resets at 3)
-	int      m_spi1_rx_pos = 0; // RX read counter within transaction (0..2, resets at 3)
+	// SPI1 (0xC00A0000) — the RF joypad module.  Register accesses are 3 bytes,
+	// full-duplex interleaved: register | read bit, then a 16-bit value.  GPIO
+	// 0xC0000044 bit 8 is the module's chip select and delimits transactions.
+	void     rf_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_rf_gpio     = 0;
+	uint8_t  m_rf_regs[0x80][2] = { };
+	uint8_t  m_spi1_cmd    = 0; // first TX byte of the transaction
+	int      m_spi1_tx_pos = 0; // bytes sent since chip select
+	int      m_spi1_rx_pos = 0; // bytes received since chip select
 
 	// RF packet reader (sub_1AAE8): three back-to-back SPI transfers per poll —
 	// 0xB2 command byte, then one byte that returns the frame length, then that
@@ -177,6 +238,10 @@ private:
 	// and is write-1-to-clear.  IRQ13_Handler tests bit 8, clears it, then
 	// calls the handler LibJoypad_RfControlTask registered.
 	uint32_t   m_extint_ctrl = 0;
+	uint32_t ddc_gpio_r(offs_t offset);
+	void     ddc_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t   m_ddc_gpio[4]  = { }; // 0xC0000020: input, output, direction, attribute
+	int        m_ddc_sda      = 1;   // driven by the display
 	emu_timer *m_rf_timer    = nullptr;
 	// PPU (0xD0500000-0xD0506FFF), from GPM4 SDK driver_l1/inc/drv_l1_sfr.h /
 	// gplib/ppu.  Control regs word-addressed 0xD0500000-0xD0500FFF; palette
@@ -195,7 +260,6 @@ private:
 	std::vector<unsigned> m_ppu_scale_y;
 	int m_ppu_scale_source_width = 0;
 	int m_ppu_scale_source_height = 0;
-	uint64_t m_ppu_last_render_frame = ~uint64_t(0);
 	uint32_t m_sd_regs[2][0x400] = { };
 };
 
@@ -203,10 +267,14 @@ private:
 void generalplus_gpm453x_game_state::arm_map(address_map &map)
 {
 	map(0x00000000, 0x01ffffff).ram(); // 32MB embedded DDR
+	// 128KB local memory (LDM).  The size is from the datasheet; the base is inferred
+	// from the US firmware, which runs clock and flash-safe code from 0x1fff6000.
+	map(0x1FFF0000, 0x2000FFFF).ram();
 	// System DMA descriptor registers — intercept to copy page data when triggered
 	map(0x1FFE001C, 0x1FFE001F).rw(FUNC(generalplus_gpm453x_game_state::dma_len_r),     FUNC(generalplus_gpm453x_game_state::dma_len_w));
 	map(0x1FFE0020, 0x1FFE0023).rw(FUNC(generalplus_gpm453x_game_state::dma_trigger_r), FUNC(generalplus_gpm453x_game_state::dma_trigger_w));
 	map(0xC0000000, 0xCFFFFFFF).noprw(); // GPM4 peripherals (GPIO/Timer/UART/NAND/SPU/etc.)
+	map(0xC0000044, 0xC0000047).lr32(NAME([this]() { return m_rf_gpio; })).w(FUNC(generalplus_gpm453x_game_state::rf_gpio_w)); // GPIO — RF module chip select (bit 8), reset (bit 7)
 	// GPIO data 0xC0000060: bit7 = HDMI hot-plug detect (Base_Main init blinks
 	// forever until set), bit0 = NAND busy line (must read clear), bit9 = RF
 	// module packet-ready (LibJoypad_RfControlTask's sub_1AAD8 gates every
@@ -214,6 +282,7 @@ void generalplus_gpm453x_game_state::arm_map(address_map &map)
 	// past its probe state).  The pad transmits continuously, so a packet is
 	// always available -- the guest task's own 10ms loop delay paces polling.
 	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x280; })).nopw();
+	map(0xC0000020, 0xC000002F).rw(FUNC(generalplus_gpm453x_game_state::ddc_gpio_r), FUNC(generalplus_gpm453x_game_state::ddc_gpio_w)); // GPIO — HDMI DDC
 	// R_SYSMONI_CTRL bit 1 gates the resident firmware's debug-print path.
 	map(0xC0000140, 0xC0000143).lr32(NAME([]() { return 0x02; })).nopw();
 	map(0xC0020070, 0xC0020073).r(FUNC(generalplus_gpm453x_game_state::timer_counter_r)); // free-running timer counter
@@ -334,21 +403,12 @@ uint32_t generalplus_gpm453x_game_state::spi1_r(offs_t offset)
 			return resp;
 		}
 
-		// Register probe. Interleaved order: TX0,RX0, TX1,RX1, TX2,RX2
-		// RX0 = dummy (cmd byte being sent); RX1,RX2 = actual register data
-		uint8_t resp = 0x00;
-		if (m_spi1_rx_pos == 1)
-		{
-			if (m_spi1_cmd == 0xa1) resp = 0x3f; // reg 0x21 read → ID byte 0
-			if (m_spi1_cmd == 0x9b) resp = 0x13; // reg 0x1B read → ID byte 0
-		}
-		else if (m_spi1_rx_pos == 2)
-		{
-			if (m_spi1_cmd == 0xa1) resp = 0xc7; // reg 0x21 read → ID byte 1
-			// reg 0x1B byte 1 = 0x00 (default)
-		}
-		if (++m_spi1_rx_pos >= 3)
-			m_spi1_rx_pos = 0;
+		// The byte clocked in with the command is a dummy.  The firmware reads
+		// back what it wrote: 0x21 and 0x1b to finish initialisation, then 0x20
+		// whenever no packet has arrived for a second, to decide whether the
+		// module needs initialising again.
+		int const pos = m_spi1_rx_pos++;
+		uint8_t const resp = (BIT(m_spi1_cmd, 7) && (pos == 1 || pos == 2)) ? m_rf_regs[m_spi1_cmd & 0x7f][pos - 1] : 0;
 		return resp;
 	}
 
@@ -359,7 +419,8 @@ void generalplus_gpm453x_game_state::spi1_w(offs_t offset, uint32_t data)
 {
 	if (offset == 2) // +0x08 TX data
 	{
-		if (!m_rf_active && (data & 0xff) == 0xb2)
+		int const pos = m_spi1_tx_pos++;
+		if (pos == 0 && (data & 0xff) == 0xb2)
 		{
 			// Sample the pad once per poll so every byte of the frame, the
 			// checksum included, describes the same instant.
@@ -371,11 +432,41 @@ void generalplus_gpm453x_game_state::spi1_w(offs_t offset, uint32_t data)
 		if (m_rf_active)
 			return; // the rest of the poll transmits padding
 
-		if (m_spi1_tx_pos == 0)
+		if (pos == 0)
 			m_spi1_cmd = data & 0xff; // latch command/register byte
-		if (++m_spi1_tx_pos >= 3)
-			m_spi1_tx_pos = 0;
+		else if (pos <= 2 && !BIT(m_spi1_cmd, 7))
+			m_rf_regs[m_spi1_cmd][pos - 1] = data & 0xff;
 	}
+}
+
+void generalplus_gpm453x_game_state::rf_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	uint32_t const old = m_rf_gpio;
+	COMBINE_DATA(&m_rf_gpio);
+	if (BIT(old & ~m_rf_gpio, 8))
+	{
+		// selected: start a new transaction
+		m_spi1_tx_pos = m_spi1_rx_pos = 0;
+		m_rf_active = false;
+	}
+}
+
+// The firmware bit-bangs the HDMI port's DDC channel: bit 4 is SCL, bit 5 is SDA.
+uint32_t generalplus_gpm453x_game_state::ddc_gpio_r(offs_t offset)
+{
+	if (offset != 0)
+		return m_ddc_gpio[offset];
+
+	uint32_t const released = ~m_ddc_gpio[2] | m_ddc_gpio[1]; // pulled up when not driven low
+	return (released & 0x10) | ((BIT(released, 5) & m_ddc_sda) << 5);
+}
+
+void generalplus_gpm453x_game_state::ddc_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	COMBINE_DATA(&m_ddc_gpio[offset]);
+	uint32_t const released = ~m_ddc_gpio[2] | m_ddc_gpio[1];
+	m_edid->sda_write(BIT(released, 5));
+	m_edid->scl_write(BIT(released, 4));
 }
 
 uint32_t generalplus_gpm453x_game_state::extint_r()
@@ -681,21 +772,7 @@ void generalplus_gpm453x_game_state::ppu_reg_w(offs_t offset, uint32_t data, uin
 	else if (offset == PPU_OFF_FB_GO)
 	{
 		if (data & 1)
-		{
-			// The real PPU has finite render throughput.  Complete at most one YUV
-			// frame every two 60Hz scanouts; intervening GO writes arrive while it
-			// is busy and the display repeats the last completed frame.  The old
-			// instantaneous model rendered about 300 invisible frames/second.
-			bool const yuv_output = (m_ppu_regs[0x1fc / 4] & 0x500) == 0x500;
-			uint64_t const frame = m_screen->frame_number();
-			if (!yuv_output)
-				ppu_composite();
-			else if (m_ppu_last_render_frame == ~uint64_t(0) || frame - m_ppu_last_render_frame >= 2)
-			{
-				m_ppu_last_render_frame = frame;
-				ppu_composite();
-			}
-		}
+			ppu_composite();
 	}
 	else
 	{
@@ -758,9 +835,9 @@ static uint32_t ppu_pack_yuv(rgb_t p0, rgb_t p1, unsigned type)
 		(uint32_t(u) << (ubyte * 8)) | (uint32_t(v) << ((ubyte ^ 2) * 8));
 }
 
-// Sprite-only compositor.  Rotation/zoom, window clipping, TEXT planes and
-// special color modes remain incomplete.  RGBA sprites blend in RGB before
-// conversion to the native RGB565 or packed YUV framebuffer format.
+// Sprite-only compositor.  Rotation, window clipping, depth ordering and TEXT
+// planes remain unimplemented.  Sprites blend in RGB before conversion to the
+// native RGB565 or packed YUV framebuffer format.
 // R_FREE_SIZE (0xd050036c) holds the active output geometry.  The vendor SDK's
 // set_ppu_free_control() packs it as (INTL << 31) | (H_size << 16) | V_size, and
 // its 320x240 panel demo writes 0x014000f0.  LeapLand writes 0x02d00195, i.e.
@@ -840,14 +917,14 @@ void generalplus_gpm453x_game_state::ppu_composite()
 	// lands on column 359.  Using fb_width/2 instead leaves the single uncovered
 	// black column that used to show down the left edge.
 	//
-	// The vertical origin is NOT the matching fb_height/2 - 1.  The same
-	// background is six 64-tall rows plus a 32-tall remainder row, spanning sprite
-	// Y [-155, +261] - 416 rows for a 405-row display - and only covers the screen
-	// when sprite Y 0 lands on line 261.  fb_height/2 was what left a 49-row black
-	// band along the bottom.  This constant is empirical; the hardware rule behind
-	// it is still unknown, so it is not yet derived from a register.
+	// The vertical origin is NOT the matching fb_height/2 - 1.  LeapLand's Save
+	// Selection background spans sprite Y [-155, +261] and only reaches the last
+	// of 405 rows when Y 0 lands on line 250 or below it; the world map spans
+	// [-191, +257] and only reaches the first row when it lands on line 257 or
+	// above.  256, the middle of the positive half of the 10-bit range, is the
+	// natural value in that window, but it is inferred rather than documented.
 	int const sprite_origin_x = fb_width / 2 - 1;
-	int const sprite_origin_y = 261;
+	int const sprite_origin_y = 256;
 
 	uint32_t const enable = m_ppu_regs[0x1fc / 4];
 	bool const yuv_output = (enable & 0x500) == 0x500;
@@ -880,8 +957,12 @@ void generalplus_gpm453x_game_state::ppu_composite()
 		}
 	}
 
+	bool const zoom_enable = (sprite_ctrl & (1u << 7)) != 0; // SP_ZOOMEN
+	bool const blend64 = (sprite_ctrl & (1u << 2)) != 0; // SP_BLDMODE64: level comes from sprite RAM
+	bool const window_enable = (enable & (1u << 13)) != 0; // narrows blend levels to 4 bits
+	bool const sprite_rgba = (m_ppu_regs[0x1f8 / 4] & (1u << 3)) != 0; // SPRITE_RGBA_ENABLE
+
 	unsigned active_sprites = 0;
-	unsigned pixels_written = 0;
 
 	for (unsigned i = 0; i < sprite_count && i < 1024; i++)
 	{
@@ -915,17 +996,33 @@ void generalplus_gpm453x_game_state::ppu_composite()
 		bool const large = (sprite_ctrl & (1u << 20)) && (ext & 4);
 		int const width  = (large ? 32 : 8) << hs;
 		int const height = (large ? 32 : 8) << vs;
+
+		// Zoom code, from the runtime's own code-to-factor helper (US 0xb57c):
+		// 1-31 shrink to code/32 and 33-63 enlarge to 1 + (code - 32)/4.
+		// Anything else is 1:1.  Held here in 1/32 units.
+		unsigned const zoom_code = zoom_enable ? (posy_raw >> 10) : 32; // B_SPN_ZOOM
+		unsigned const zoom = !zoom_code ? 32 : zoom_code <= 32 ? zoom_code : (zoom_code - 28) * 8;
+		int const out_width = std::max<int>(width * zoom / 32, 1);
+		int const out_height = std::max<int>(height * zoom / 32, 1);
 		if (!(sprite_ctrl & 2)) // centre origin, positive Y points upwards
 		{
-			posx += sprite_origin_x - width / 2;
-			posy = sprite_origin_y - posy - height / 2;
+			posx += sprite_origin_x - out_width / 2;
+			posy = sprite_origin_y - posy - out_height / 2;
 		}
+
+		// Sprite-wide opacity.  With windows enabled the low two bits of the
+		// 6-bit level select the window, leaving a 4-bit level.  The global
+		// 4-level mode (blend64 clear) is not implemented and draws opaque.
+		unsigned opacity = 255;
+		if (blend64 && (attr0 & (1u << 14))) // B_SPN_BLD
+			opacity = window_enable ? ((attr1 >> 10) & 0xf) * 17 : ((attr1 >> 8) & 0x3f) * 255 / 63;
 
 		// Reverse gplib_ppu_sprite_attribute_charnum_calculate(): recover the
 		// pixel data address the firmware encoded into charnum.
 		uint32_t pixel_addr;
 		bool const depth16 = color_depth == 3 && (attr0 & 0x100);
-		bool const rgba = depth16 && palette_sel == 5 && (m_ppu_regs[0x1f8 / 4] & 8);
+		bool const rgba8888 = depth16 && palette_sel == 5 && sprite_rgba;
+		bool const argb4444 = depth16 && palette_sel == 11 && sprite_rgba;
 		if (direct_mode)
 		{
 			// LeapLand's PPU_setSpritePatternAddrOffset (runtime 0xa544)
@@ -955,91 +1052,109 @@ void generalplus_gpm453x_game_state::ppu_composite()
 		bool const hflip = (flip & 1) != 0;
 		bool const vflip = (flip & 2) != 0;
 
-		for (int y = 0; y < height; y++)
+		int const x_begin = std::max(0, -posx);
+		int const x_end = std::min(out_width, fb_width - posx);
+		int const y_begin = std::max(0, -posy);
+		int const y_end = std::min(out_height, fb_height - posy);
+		if (!opacity || x_begin >= x_end || y_begin >= y_end)
+			continue;
+
+		// fetch(pixel_index) returns ARGB8888; zero alpha is transparent.  It is
+		// a template argument so that each format gets its own tight loop.
+		auto const draw = [&] (auto const &fetch)
 		{
-			int const dst_y = posy + y;
-			if (dst_y < 0 || dst_y >= fb_height)
-				continue;
-			int const src_y = vflip ? (height - 1 - y) : y;
-
-			for (int x = 0; x < width; x++)
+			for (int y = y_begin; y < y_end; y++)
 			{
-				int const dst_x = posx + x;
-				if (dst_x < 0 || dst_x >= fb_width)
-					continue;
-				int const src_x = hflip ? (width - 1 - x) : x;
-				uint32_t const pixel_index = src_y * width + src_x;
-
-				rgb_t pixel;
-				unsigned alpha = 255;
-				if (rgba)
+				unsigned const zoomed_y = (zoom == 32) ? y : std::min<int>(y * 32 / zoom, height - 1);
+				uint32_t const row = (vflip ? (height - 1 - zoomed_y) : zoomed_y) * width;
+				rgb_t *const dest_row = &framebuffer[(posy + y) * fb_width + posx + x_begin];
+				for (int x = x_begin; x < x_end; x++)
 				{
-					// RRGGBBAA dwords (AA,BB,GG,RR bytes in DDR).
-					uint32_t const color = ppu_ram_read32(pixel_addr + pixel_index * 4);
-					alpha = color & 0xff;
+					unsigned const zoomed_x = (zoom == 32) ? x : std::min<int>(x * 32 / zoom, width - 1);
+					rgb_t const pixel(fetch(row + (hflip ? (width - 1 - zoomed_x) : zoomed_x)));
+					unsigned alpha = pixel.a();
 					if (!alpha)
 						continue;
-					pixel = rgb_t(color >> 24, color >> 16, color >> 8);
+					if (opacity != 255)
+						alpha = (alpha * opacity + 127) / 255;
+					rgb_t &dest = dest_row[x - x_begin];
+					if (alpha == 255)
+						dest = pixel;
+					else
+						dest = rgb_t((pixel.r() * alpha + dest.r() * (255 - alpha) + 127) / 255,
+							(pixel.g() * alpha + dest.g() * (255 - alpha) + 127) / 255,
+							(pixel.b() * alpha + dest.b() * (255 - alpha) + 127) / 255);
 				}
-				else if (depth16)
-				{
-					uint16_t const color = ppu_ram_read16(pixel_addr + pixel_index * 2);
-					uint32_t const transparent = m_ppu_regs[0x1f4 / 4];
-					if ((transparent & (1u << 24)) && color == (transparent & 0xffff))
-						continue;
-					if (palette_sel == 1 && (color & 0x8000))
-						continue;
-					pixel = palette_sel == 1 ? ppu_rgb555(color) : ppu_rgb565(color);
-				}
-				else
-				{
-					unsigned color_index;
-					switch (color_depth)
+			}
+		};
+
+		// Read DDR directly when the whole pattern lies inside it.
+		uint8_t const *const pattern = pixel_addr <= 0x02000000 - width * height * 4 ? m_ram + pixel_addr : nullptr;
+
+		if (rgba8888)
+		{
+			// RRGGBBAA dwords (AA,BB,GG,RR bytes in DDR).
+			auto const convert = [] (uint32_t color) { return (color >> 8) | (color << 24); };
+			if (pattern)
+				draw([&] (uint32_t n) { uint32_t color; std::memcpy(&color, pattern + n * 4, 4); return convert(color); });
+			else
+				draw([&] (uint32_t n) { return convert(ppu_ram_read32(pixel_addr + n * 4)); });
+		}
+		else if (argb4444)
+		{
+			// Inferred from LeapLand's map screen, whose water overlays store
+			// transparent texels as 0x0fff and 0x0000 with ramps in bits 12-15.
+			draw([&] (uint32_t n)
+			{
+				uint32_t const color = ppu_ram_read16(pixel_addr + n * 2);
+				return (((color & 0xf000) << 12) | ((color & 0x0f00) << 8) | ((color & 0x00f0) << 4) | (color & 0x000f)) * 0x11;
+			});
+		}
+		else if (depth16)
+		{
+			uint32_t const transparent = m_ppu_regs[0x1f4 / 4];
+			bool const keyed = (transparent & (1u << 24)) != 0;
+			uint16_t const key = transparent;
+			draw([&] (uint32_t n) -> uint32_t
+			{
+				uint16_t const color = ppu_ram_read16(pixel_addr + n * 2);
+				if ((keyed && color == key) || (palette_sel == 1 && (color & 0x8000)))
+					return 0;
+				return palette_sel == 1 ? ppu_rgb555(color) : ppu_rgb565(color);
+			});
+		}
+		else
+		{
+			// Palette entries occupy dwords; their low halfword is RGB555
+			// with bit 15 marking transparency (including nonzero indices).
+			static constexpr unsigned INDEX_COUNT[4] = { 4, 16, 64, 256 };
+			uint32_t const index_base = color_depth < 2 ? palette_sel << 4 : 0;
+			uint32_t colors[256];
+			for (unsigned n = 0; n < INDEX_COUNT[color_depth]; n++)
+			{
+				uint32_t const pal_off = (palette_bank_base + (index_base | n) * 4) & 0x3fff;
+				uint16_t const color = m_ppu_palette[pal_off] | (m_ppu_palette[pal_off + 1] << 8);
+				colors[n] = (color & 0x8000) ? 0 : uint32_t(ppu_rgb555(color));
+			}
+			switch (color_depth)
+			{
+				case 0: // 2bpp
+					draw([&] (uint32_t n) { return colors[(ppu_ram_read8(pixel_addr + n / 4) >> ((n & 3) * 2)) & 0x3]; });
+					break;
+				case 1: // 4bpp
+					draw([&] (uint32_t n) { return colors[(ppu_ram_read8(pixel_addr + n / 2) >> ((n & 1) * 4)) & 0xf]; });
+					break;
+				case 2: // 6bpp
+					draw([&] (uint32_t n)
 					{
-						case 0: // 2bpp
-						{
-							uint8_t const b = ppu_ram_read8(pixel_addr + pixel_index / 4);
-							color_index = (b >> ((pixel_index & 3) * 2)) & 0x3;
-							color_index |= palette_sel << 4;
-							break;
-						}
-						case 1: // 4bpp
-						{
-							uint8_t const b = ppu_ram_read8(pixel_addr + pixel_index / 2);
-							color_index = (pixel_index & 1) ? (b >> 4) : (b & 0xf);
-							color_index |= palette_sel << 4;
-							break;
-						}
-						case 2: // 6bpp
-						{
-							uint32_t const bit_off = pixel_index * 6;
-							uint32_t const byte_off = bit_off / 8;
-							uint16_t const w = ppu_ram_read8(pixel_addr + byte_off) | (ppu_ram_read8(pixel_addr + byte_off + 1) << 8);
-							color_index = (w >> (bit_off & 7)) & 0x3f;
-							break;
-						}
-						default: // 8bpp indexed
-							color_index = ppu_ram_read8(pixel_addr + pixel_index);
-							break;
-					}
-
-					// Palette entries occupy dwords; their low halfword is RGB555
-					// with bit 15 marking transparency (including nonzero indices).
-					uint32_t const pal_off = (palette_bank_base + color_index * 4) & 0x3fff;
-					uint16_t const color = m_ppu_palette[pal_off] | (m_ppu_palette[pal_off + 1] << 8);
-					if (color & 0x8000)
-						continue;
-					pixel = ppu_rgb555(color);
-				}
-
-				rgb_t &dest = framebuffer[dst_y * fb_width + dst_x];
-				if (alpha == 255)
-					dest = pixel;
-				else
-					dest = rgb_t((pixel.r() * alpha + dest.r() * (255 - alpha) + 127) / 255,
-						(pixel.g() * alpha + dest.g() * (255 - alpha) + 127) / 255,
-						(pixel.b() * alpha + dest.b() * (255 - alpha) + 127) / 255);
-				pixels_written++;
+						uint32_t const bit_off = n * 6;
+						uint32_t const addr = pixel_addr + bit_off / 8;
+						return colors[((ppu_ram_read8(addr) | (ppu_ram_read8(addr + 1) << 8)) >> (bit_off & 7)) & 0x3f];
+					});
+					break;
+				default: // 8bpp
+					draw([&] (uint32_t n) { return colors[ppu_ram_read8(pixel_addr + n)]; });
+					break;
 			}
 		}
 	}
@@ -1064,8 +1179,8 @@ void generalplus_gpm453x_game_state::ppu_composite()
 
 	static unsigned frame_log = 0;
 	if (frame_log < 8 || !(frame_log % 120))
-		osd_printf_info("PPU-COMPOSITE: frame=%u active_sprites=%u pixels_written=%u fbo_addr=%08x\n",
-			frame_log, active_sprites, pixels_written, fbo_addr);
+		osd_printf_info("PPU-COMPOSITE: frame=%u active_sprites=%u fbo_addr=%08x\n",
+			frame_log, active_sprites, fbo_addr);
 	frame_log++;
 
 }
@@ -1130,8 +1245,8 @@ uint32_t generalplus_gpm453x_game_state::screen_update(screen_device &screen, bi
 	// from R_FREE_SIZE (720x405 here); the padding rows are never displayed.
 	// Decode the configured native framebuffer format (LeapLand selects packed YUV)
 	// and scale to the HDMI dimensions.
-	static constexpr uint32_t framebuffer_table = 0x0013d6a0;
-	static constexpr uint32_t current_buffer_index = 0x0013d608;
+	uint32_t const framebuffer_table = m_layout->framebuffer_table;
+	uint32_t const current_buffer_index = m_layout->current_buffer_index;
 	int source_width, source_height;
 	ppu_display_size(source_width, source_height);
 
@@ -1242,9 +1357,9 @@ void generalplus_gpm453x_game_state::bootstrap()
 	address_space &mem = m_maincpu->space(AS_PROGRAM);
 
 	// Load runtime directly to 0x00000000 (skipping bootloader — it needs NAND controller)
-	// APP partition 0 payload at 0x5C0200 in stripped NAND, 0x953 sectors * 512 = 0x12A600 bytes
+	// APP partition 0 payload at 0x5C0200 in stripped NAND, 0x953 sectors * 512 = 0x12A600 bytes (UK)
 	const int runtime_src  = 0x5C0200;
-	const int runtime_size = 0x12A600;
+	const int runtime_size = m_layout->runtime_size;
 	if ((int)m_strippedrom.size() >= runtime_src + runtime_size)
 	{
 		for (int i = 0; i < runtime_size; i++)
@@ -1256,9 +1371,9 @@ void generalplus_gpm453x_game_state::bootstrap()
 	// 0x004597xx), so preload it exactly where the resident file loader would.
 	// This lets bring-up continue while the still-incomplete NAND FTL/FAT path is
 	// being modelled; execution remains under control of the resident runtime.
-	const int fapp_src  = 0x7d90000;
+	const int fapp_src  = m_layout->fapp_src;
 	const int fapp_dst  = 0x00300000;
-	const int fapp_size = 0x0015996c;
+	const int fapp_size = m_layout->fapp_size;
 	if ((int)m_strippedrom.size() >= fapp_src + fapp_size)
 	{
 		for (int i = 0; i < fapp_size; i++)
@@ -1275,8 +1390,8 @@ void generalplus_gpm453x_game_state::bootstrap()
 	// return 1: replace the LDRB R0,[R3] (18 78) with MOVS R0,#1 (01 20).
 	// Original: 2FBF8: 01 4B LDR R3,[PC,#4]   2FBFA: 18 78 LDRB R0,[R3]   2FBFC: 70 47 BX LR
 	// Patched:  2FBF8: 01 4B (dead, harmless)  2FBFA: 01 20 MOVS R0,#1     2FBFC: 70 47 BX LR
-	mem.write_byte(0x2FBFA, 0x01);
-	mem.write_byte(0x2FBFB, 0x20);
+	mem.write_byte(m_layout->bch_ok + 2, 0x01);
+	mem.write_byte(m_layout->bch_ok + 3, 0x20);
 
 	// The resident runtime enters its NAND lock at 0x2731c before the second
 	// filesystem initialisation.  Its statically-created semaphore is empty at
@@ -1284,10 +1399,10 @@ void generalplus_gpm453x_game_state::bootstrap()
 	// xQueueReceive and only the idle task remains runnable.  Until the semaphore
 	// construction semantics are modelled, make this uncontended lock acquisition
 	// succeed (MOVS r0,#0; BX lr).  NAND transfers remain serialized by Base_Main.
-	mem.write_byte(0x2731c, 0x00);
-	mem.write_byte(0x2731d, 0x20);
-	mem.write_byte(0x2731e, 0x70);
-	mem.write_byte(0x2731f, 0x47);
+	mem.write_byte(m_layout->nand_lock, 0x00);
+	mem.write_byte(m_layout->nand_lock + 1, 0x20);
+	mem.write_byte(m_layout->nand_lock + 2, 0x70);
+	mem.write_byte(m_layout->nand_lock + 3, 0x47);
 
 }
 
@@ -1303,11 +1418,16 @@ void generalplus_gpm453x_game_state::gpm453x(machine_config &config)
 	m_maincpu->set_debug_tx_address(0x00004bbc);
 	m_maincpu->debug_tx_callback().set(FUNC(generalplus_gpm453x_game_state::debug_tx_w));
 
+	auto &edid = downcast<gpm453x_display_edid_device &>(GPM453X_DISPLAY_EDID(config, "edid", 0U));
+	edid.sda_callback().set([this] (int state) { m_ddc_sda = state; });
+
 	SCREEN(config, m_screen);
 	m_screen->set_refresh_hz(60);
+	m_screen->set_physical_aspect(16, 9);
 	m_screen->set_size(1280, 720);
 	m_screen->set_visarea(0, 1280-1, 0, 720-1);
 	m_screen->set_screen_update(FUNC(generalplus_gpm453x_game_state::screen_update));
+	m_screen->screen_vblank().set([this] (int state) { if (state) m_maincpu->gpm453x_vblank(); });
 
 	SPEAKER(config, "speaker", 2).front();
 }
@@ -1359,9 +1479,24 @@ void generalplus_gpm453x_game_state::init_gpm453x()
 	nand_init(0x1100, 0x1000); // 4096 data + 256 OOB per page; bootstrap runs on every reset
 }
 
+void generalplus_gpm453x_game_state::init_leaplandu()
+{
+	init_gpm453x();
+	m_layout = &LAYOUT_US;
+	m_maincpu->set_gpm453x_firmware(armm_cpu_device::gpm453x_firmware::LEAPLAND_US);
+	m_maincpu->set_debug_tx_address(0x000053fc);
+}
+
 ROM_START( leapland )
 	ROM_REGION( 0x22000000, "nand", ROMREGION_ERASEFF )
 	ROM_LOAD( "tc58nvg2s0hta00_withspare.u2", 0x000000, 0x22000000, CRC(2482c26d) SHA1(2ebaacdcc9188bcf86507ebdc9cea6e13f9b9988) )
+ROM_END
+
+// Consensus of five raw reads, then corrected with the BCH-12 parity stored in the
+// spare area: 1408 single-bit errors fixed, no uncorrectable segments.
+ROM_START( leaplandu )
+	ROM_REGION( 0x22000000, "nand", ROMREGION_ERASEFF )
+	ROM_LOAD( "leapland_us_tc58nvg2s0hta00_ecc_corrected.bin", 0x000000, 0x22000000, CRC(500091a5) SHA1(cfb144c685c1049c15620057e54f5030116eaae4) )
 ROM_END
 
 ROM_START( leappawp )
@@ -1371,5 +1506,9 @@ ROM_END
 
 } // anonymous namespace
 
+
+DEFINE_DEVICE_TYPE_PRIVATE(GPM453X_DISPLAY_EDID, device_t, gpm453x_display_edid_device, "gpm453x_display_edid", "GPM453x HDMI display EDID")
+
 CONS( 2021, leapland, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "LeapLand Adventures (UK)",        MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2022, leaplandu, leapland, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_leaplandu, "LeapFrog", "LeapLand Adventures (US)",       MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
 CONS( 2021, leappawp, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "PAW Patrol: To the Rescue! (UK)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )

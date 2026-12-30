@@ -206,7 +206,7 @@ public:
 
 	bool PreCodeReadHook(bool is_thumb, uint32_t pc, Dynarmic::A32::IREmitter &ir) override
 	{
-		bool interpret = is_thumb && (armm_cpu_device::is_trap_pc(pc) || pc == m_owner.m_debug_tx_address);
+		bool interpret = is_thumb && (m_owner.is_trap_pc(pc) || pc == m_owner.m_debug_tx_address);
 		if (is_thumb)
 		{
 			auto const code = MemoryReadCode(pc);
@@ -261,6 +261,8 @@ public:
 		sync_from_jit();
 		m_owner.dynarmic_interpret(pc, instructions);
 		sync_to_jit();
+		if (m_owner.m_sleeping) // a PC trap can put the CPU to sleep
+			m_jit->HaltExecution();
 	}
 
 	void CallSVC(uint32_t) override
@@ -368,8 +370,8 @@ void armm_cpu_device::execute_run_dynarmic()
 		check_pending_exceptions();
 		if (m_sleeping)
 		{
-			execute_run_interpreted();
-			return;
+			sleep_until_event();
+			continue;
 		}
 		m_dynarmic->run();
 	}

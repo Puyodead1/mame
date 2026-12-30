@@ -103,6 +103,10 @@ public:
     virtual ~armm_cpu_device();
 
     void set_vtor(uint32_t vtor) { m_vtor = vtor & 0xffffff80U; }
+    // Selects the firmware build whose addresses pc_trap() should use.
+    enum class gpm453x_firmware : uint8_t { LEAPLAND_UK, LEAPLAND_US };
+    void set_gpm453x_firmware(gpm453x_firmware firmware);
+    void gpm453x_vblank() { m_gpm453x_vblank = true; }
     void set_debug_tx_address(uint32_t address) { m_debug_tx_address = address & ~1U; }
     auto debug_tx_callback() { return m_debug_tx_cb.bind(); }
 
@@ -232,6 +236,7 @@ private:
     //----------------------------------------------------------------------
     int      m_icount;
     bool     m_sleeping;    // WFI/WFE
+    bool     m_gpm453x_vblank = false; // display blank since the last PPU_waitVBLK
 
     //----------------------------------------------------------------------
     // Helpers: flag accessors
@@ -474,6 +479,7 @@ private:
     void execute_block(const armm_block &blk);
     void execute_run_cached();
     void execute_run_interpreted();
+    void sleep_until_event();
 
     // Optional Dynarmic A32/Thumb backend.  Kept behind an opaque state so the
     // core does not expose third-party headers to every translation unit.
@@ -542,10 +548,44 @@ private:
 	void trap_write_dword(uint32_t addr, uint32_t value);
 	static constexpr unsigned TRAP_PC_COUNT = 42;
 	static const uint32_t s_trap_pcs[TRAP_PC_COUNT];
-	static bool is_trap_pc(uint32_t pc)
+
+	// Other builds of the firmware place the same code elsewhere.  Each trap is
+	// identified by its UK address; a build with a remap table translates its own
+	// PCs to those.  Several PCs may share one trap.
+	struct trap_remap { uint32_t pc, id; };
+	struct firmware_info
 	{
-		return std::binary_search(std::begin(s_trap_pcs), std::end(s_trap_pcs), pc);
+		trap_remap const *remap;        // sorted by pc, or nullptr for identity
+		unsigned remap_count;
+		uint32_t vblank_flag;
+		uint32_t file_open_ptr;
+		uint32_t file_size_ptr;
+		uint32_t node_manager;
+		uint32_t drvnand_initial;
+		uint32_t axi_dma_wait_lr;
+		uint32_t base_main_wait_lr;
+		uint32_t sd_mutex_lr;
+		uint32_t audio_ready;
+		uint32_t audio_count;
+		char const *fs_root;
+		char const *fs_overlay;
+	};
+	static const trap_remap s_us_traps[];
+	static const firmware_info s_firmware_uk;
+	static const firmware_info s_firmware_us;
+	firmware_info const *m_firmware = &s_firmware_uk;
+
+	// returns 0 (the vector table, never a trap) if pc is not intercepted
+	uint32_t trap_id(uint32_t pc) const
+	{
+		if (!m_firmware->remap)
+			return std::binary_search(std::begin(s_trap_pcs), std::end(s_trap_pcs), pc) ? pc : 0;
+		trap_remap const *const last = m_firmware->remap + m_firmware->remap_count;
+		trap_remap const *const found = std::lower_bound(m_firmware->remap, last, pc,
+				[] (trap_remap const &entry, uint32_t value) { return entry.pc < value; });
+		return (found != last && found->pc == pc) ? found->id : 0;
 	}
+	bool is_trap_pc(uint32_t pc) const { return trap_id(pc) != 0; }
 
 
     int  highest_priority_pending() const;

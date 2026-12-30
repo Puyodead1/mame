@@ -286,6 +286,7 @@ void armm_cpu_device::device_start()
     save_item(NAME(m_systick_frac));
     save_item(NAME(m_systick_pending));
     save_item(NAME(m_sleeping));
+    save_item(NAME(m_gpm453x_vblank));
 
     set_icountptr(m_icount);
 }
@@ -333,6 +334,7 @@ void armm_cpu_device::device_reset()
     m_systick_pending = false;
 
     m_sleeping = false;
+    m_gpm453x_vblank = false;
 }
 
 void armm_cpu_device::state_string_export(const device_state_entry &entry, std::string &str) const
@@ -746,16 +748,16 @@ static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string con
 			if (package_path.find(package) != std::string::npos && offset < bytes.size())
 				bytes[offset] = char(value);
 		};
-		patch("/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
-		patch("/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
-		patch("/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
-		patch("/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
-		patch("/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
-		patch("/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
-		patch("/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
-		patch("/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
-		patch("/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
-		patch("/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
+		patch("/UK/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
+		patch("/UK/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
 		it = s_cache.emplace(package_path, cache_entry{ std::move(bytes), { } }).first;
 	}
 	std::string const &data = it->second.data;
@@ -870,7 +872,7 @@ static bool gpm453x_pkgz_lookup(std::string const &package_path, std::string con
 	// This final frame name itself crosses the boundary after MENU block 75;
 	// its resource begins in that block but no complete copy of the name exists
 	// in either decompressed block for the indexer to discover.
-	if (package_path.find("/Gfx/MENU/gfx.pkz") != std::string::npos &&
+	if (package_path.find("/UK/Gfx/MENU/gfx.pkz") != std::string::npos &&
 		name == "S_191_ATV_NIS_INTRO_NIS1_BG1_PNG_65.geb")
 	{
 		out_offset = 0x27de50;
@@ -939,6 +941,51 @@ const uint32_t armm_cpu_device::s_trap_pcs[armm_cpu_device::TRAP_PC_COUNT] =
 	0x0036a488, 0x0036a874,
 };
 
+// The US build (Mar 31 2022) of the UK build's (Jun 24 2021) code, found by
+// matching the surrounding instructions.  Its Base_Main has three copies of the
+// final wait loop at UK 0x1e3ec, selected by region code.  The US region code takes
+// another path, with boot audio, which reaches the same hand-off at 0x1e8f6.
+const armm_cpu_device::trap_remap armm_cpu_device::s_us_traps[] =
+{
+	{ 0x000042e0, 0x00003aa0 }, { 0x00006ca8, 0x000063e4 }, { 0x00006d10, 0x0000644c },
+	{ 0x00006d4c, 0x00006488 }, { 0x00006d6c, 0x000064a8 }, { 0x00006dbc, 0x000064f8 },
+	{ 0x00006de8, 0x00006524 }, { 0x00006e50, 0x0000658c }, { 0x00006f28, 0x00006664 },
+	{ 0x0000abe0, 0x0000a31c }, { 0x0001e844, 0x0001e310 }, { 0x0001e8f6, 0x0001e3ec },
+	{ 0x0001e97c, 0x0001e3ec }, { 0x0001e9da, 0x0001e3ec }, { 0x0001eac6, 0x0001e3ec },
+	{ 0x00021d38, 0x000216dc }, { 0x000236d8, 0x0002307c }, { 0x00046db0, 0x00046db0 },
+	{ 0x003003a4, 0x003003a4 }, { 0x003007c4, 0x003007c4 }, { 0x003007c8, 0x003007c8 },
+	{ 0x00300be4, 0x00300be4 }, { 0x00301024, 0x00301024 }, { 0x00330fd4, 0x00330d28 },
+	{ 0x003327a4, 0x003324f8 }, { 0x003327ba, 0x0033250e }, { 0x003327d4, 0x00332528 },
+	{ 0x00334230, 0x00333f84 }, { 0x00334518, 0x0033426c }, { 0x0033497c, 0x003346d0 },
+	{ 0x0033498a, 0x003346de }, { 0x003349d4, 0x00334728 }, { 0x00334a08, 0x0033475c },
+	{ 0x00334a58, 0x003347ac }, { 0x00334a5e, 0x003347b2 }, { 0x00334cb4, 0x00334a08 },
+	{ 0x0033561a, 0x0033536e }, { 0x0033562a, 0x0033537e }, { 0x00335646, 0x0033539a },
+	{ 0x00352a40, 0x00352794 }, { 0x00358f98, 0x00358cf0 }, { 0x0035d93c, 0x0035d680 },
+	{ 0x0035dc54, 0x0035d998 }, { 0x003691de, 0x00368f22 }, { 0x0036a744, 0x0036a488 },
+	{ 0x0036ab30, 0x0036a874 },
+};
+
+const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_uk =
+{
+	nullptr, 0,
+	0x0013d650, 0x0048d988, 0x0048d9c4, 0x0045eafc, 0x0002c800,
+	0x00002eb5, 0x0001ed8f, 0x00033cad, 0x00142b7c, 0x00142b94,
+	"leapland_fs", "/tmp/leapland-fs-overlay"
+};
+
+const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_us =
+{
+	s_us_traps, unsigned(std::size(s_us_traps)),
+	0x0013ecd4, 0x0048dcc8, 0x0048dd04, 0x0045ee3c, 0x0002ce5c,
+	0x00003729, 0x0001f3eb, 0x00034309, 0x001441fc, 0x00144214,
+	"leaplandu_fs", "/tmp/leaplandu-fs-overlay"
+};
+
+void armm_cpu_device::set_gpm453x_firmware(gpm453x_firmware firmware)
+{
+	m_firmware = (firmware == gpm453x_firmware::LEAPLAND_US) ? &s_firmware_us : &s_firmware_uk;
+}
+
 // Returns true if the trap fully handled this PC and the instruction at it
 // must be skipped -- i.e. the `continue` of the original inline switch.
 // Returning false means "fall through to normal execution", which is what
@@ -972,24 +1019,43 @@ bool armm_cpu_device::pc_trap()
 	// of sequential PC compares) since this runs on every interpreted
 	// instruction once gpm453x_mount_active is set, which is for virtually
 	// the whole session.
-	switch (m_r[15])
+	switch (m_firmware->remap ? trap_id(m_r[15]) : m_r[15])
 	{
+	case 0x00046db0:
+		// US build only (this ID is the US address; the UK build has no such
+		// code and no trap here).  Veneer to the clock setup routine that runs
+		// from local memory.  It retrains the DDR timing after changing the PLL,
+		// stepping the read delay until a test pattern comes back wrong; emulated
+		// memory never returns a wrong value, so that search cannot end.  Return
+		// to the caller, leaving the clock state as the UK build has it.
+		m_r[15] = m_r[14] & ~1u;
+		return true;
+
 	case 0x0000a31c:
 		// PPU_waitVBLK.  0x13d650 is a "frame already pending" flag: the
 		// function spins while it is set, then sets it itself and tail-calls
 		// sub_98ac, which is the entire per-frame commit -- sprite DMA,
 		// palette/textplane/sprite register copy, and finally R_PPU_FB_GO.
 		// Only the real PPU vblank ISR clears the flag, and we raise no
-		// periodic PPU interrupt, so the spin never ends on its own.
+		// periodic PPU interrupt, so stand in for the ISR here: clear the
+		// flag once per display blank and let the guest's own code go on to
+		// commit the frame it just built.
 		//
-		// Clear the flag instead of returning early.  Forcing a return does
-		// end the spin, but it also skips sub_98ac, so the frame the engine
-		// just built is never handed to the PPU: that is why the composite
-		// only ever ran for the handful of frames pushed directly during
-		// init.  Clearing it lets the guest's own code run unmodified and
-		// supplies exactly the one thing the missing ISR would have.
+		// Until that blank arrives the hardware would spin.  Sleep at the
+		// function's entry instead; SysTick still wakes the CPU every
+		// millisecond, so other tasks are scheduled as usual, and the trap
+		// is taken again on return.  Clearing the flag unconditionally made
+		// the engine build hundreds of frames a second that nobody saw.
 		if (gpm453x_mount_active)
-			trap_write_dword(0x0013d650, 0);
+		{
+			if (!m_gpm453x_vblank)
+			{
+				m_sleeping = true;
+				return true;
+			}
+			m_gpm453x_vblank = false;
+			trap_write_dword(m_firmware->vblank_flag, 0);
+		}
 		break;
 
 	case 0x00358cf0:
@@ -1079,7 +1145,7 @@ bool armm_cpu_device::pc_trap()
 		{
 			static unsigned hits = 0;
 			if (hits++ < 64)
-				osd_printf_info("FAPP DYN-FILEOPEN-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D988), hits);
+				osd_printf_info("FAPP DYN-FILEOPEN-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(m_firmware->file_open_ptr), hits);
 		}
 		break;
 
@@ -1089,7 +1155,7 @@ bool armm_cpu_device::pc_trap()
 		{
 			static unsigned hits = 0;
 			if (hits++ < 64)
-				osd_printf_info("FAPP DYN-GETFILESIZE-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(0x48D9C4), hits);
+				osd_printf_info("FAPP DYN-GETFILESIZE-ENTRY lr=%08x r0=%08x resolved_ptr=%08x count=%u\n", m_r[14], m_r[0], m_program->read_dword(m_firmware->file_size_ptr), hits);
 		}
 		break;
 
@@ -1132,10 +1198,9 @@ bool armm_cpu_device::pc_trap()
 				while (!relative.empty() && relative.front() == '/')
 					relative.erase(relative.begin());
 				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-				std::string const root = configured_root ? configured_root :
-					"leapland_fs";
+				std::string const root = configured_root ? configured_root : m_firmware->fs_root;
 				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
-				std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
+				std::string const overlay = configured_overlay ? configured_overlay : m_firmware->fs_overlay;
 				std::string const overlay_path = overlay + "/" + relative;
 				std::string const source_path = root + "/" + relative;
 				std::string const host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
@@ -1297,7 +1362,7 @@ bool armm_cpu_device::pc_trap()
 		// the image reaches the guest.  Until that exists, repair the two
 		// bytes that stop the frontend from building any widget at all.
 		static bool patched = false;
-		if (!patched)
+		if (!patched && m_firmware == &s_firmware_uk)
 		{
 			patched = true;
 			static constexpr struct { uint32_t addr; uint8_t bad, good; } fixups[] = {
@@ -1322,9 +1387,9 @@ bool armm_cpu_device::pc_trap()
 		// parses the firmware-embedded COM stage table (0x3f2b7c, 0x6627c
 		// bytes) into slot 0 of manager 0x45eafc -- the table every widget id
 		// is looked up in.  Report how many records it actually produced.
-		uint32_t const begin = m_program->read_dword(0x0045eafc + 0x04);
-		uint32_t const esz   = m_program->read_dword(0x0045eafc + 0x14);
-		uint32_t const end   = m_program->read_dword(0x0045eafc + 0x18);
+		uint32_t const begin = m_program->read_dword(m_firmware->node_manager + 0x04);
+		uint32_t const esz   = m_program->read_dword(m_firmware->node_manager + 0x14);
+		uint32_t const end   = m_program->read_dword(m_firmware->node_manager + 0x18);
 		osd_printf_info("FAPP COMTBL-LOADED size=%u (begin=%08x end=%08x esz=%u)\n",
 			esz ? (end - begin) / esz : 0, begin, end, esz);
 		break;
@@ -1635,7 +1700,7 @@ bool armm_cpu_device::pc_trap()
 		{
 			static unsigned hits = 0;
 			if (hits++ < 64)
-				osd_printf_info("FAPP GETFILESIZE-RETURN r0=%08x resolved_ptr=%08x count=%u\n", m_r[0], m_program->read_dword(0x48D9C4), hits);
+				osd_printf_info("FAPP GETFILESIZE-RETURN r0=%08x resolved_ptr=%08x count=%u\n", m_r[0], m_program->read_dword(m_firmware->file_size_ptr), hits);
 		}
 		break;
 
@@ -1662,10 +1727,9 @@ bool armm_cpu_device::pc_trap()
 				while (!relative.empty() && relative.front() == '/')
 					relative.erase(relative.begin());
 				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-				std::string const root = configured_root ? configured_root :
-					"leapland_fs";
+				std::string const root = configured_root ? configured_root : m_firmware->fs_root;
 				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
-				std::string const overlay = configured_overlay ? configured_overlay : "/tmp/leapland-fs-overlay";
+				std::string const overlay = configured_overlay ? configured_overlay : m_firmware->fs_overlay;
 				std::string const source_path = root + "/" + relative;
 				std::string const overlay_path = overlay + "/" + relative;
 				unsigned const guest_mode = m_r[1];
@@ -1812,16 +1876,16 @@ bool armm_cpu_device::pc_trap()
 					gpm453x_host_file_paths[handle].find(package) != std::string::npos)
 					trap_write_byte(destination + uint32_t(offset - start), value);
 			};
-			patch_byte("/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
-			patch_byte("/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
+			patch_byte("/UK/Gfx/COM/gfx.pkz",  0x0fff22, 0x06);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x8d18c3, 0x0e);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x8d18f5, 0x68);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x320a6d, 0x0c);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x33e437, 0x03);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x3c6e7f, 0x08);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x1fb4e0, 0x61);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x259a39, 0xf4);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x292e71, 0x15);
+			patch_byte("/UK/Gfx/MENU/gfx.pkz", 0x292e75, 0xb0);
 			m_r[0] = transferred;
 			m_r[15] = m_r[14] & ~1u;
 			return true;
@@ -1895,14 +1959,14 @@ bool armm_cpu_device::pc_trap()
 		// have left initialized.  Skip only that inner hardware reinitialisation;
 		// the per-drive wrappers must still run because they populate capacity,
 		// partition offsets, and logical-sector translation state.
-		trap_write_byte(0x2c800, 0x00); // MOVS r0,#0
-		trap_write_byte(0x2c801, 0x20);
-		trap_write_byte(0x2c802, 0x70); // BX lr
-		trap_write_byte(0x2c803, 0x47);
+		trap_write_byte(m_firmware->drvnand_initial, 0x00); // MOVS r0,#0
+		trap_write_byte(m_firmware->drvnand_initial + 1, 0x20);
+		trap_write_byte(m_firmware->drvnand_initial + 2, 0x70); // BX lr
+		trap_write_byte(m_firmware->drvnand_initial + 3, 0x47);
 		break;
 
 	case 0x00003aa0:
-		if (m_r[14] == 0x00002eb5 && m_r[2] == 0xffffffff)
+		if (m_r[14] == m_firmware->axi_dma_wait_lr && m_r[2] == 0xffffffff)
 		{
 			// Return pdFALSE so sub_20E8 (AXI DMA wait) fails and sub_273A8
 			// falls through to sub_31250 (CPU memcpy) which actually copies data.
@@ -1914,13 +1978,13 @@ bool armm_cpu_device::pc_trap()
 			m_r[15] = m_r[14] & ~1u;
 			return true;
 		}
-		if (gpm453x_mount_active && m_r[14] == 0x0001ed8f && m_r[0] == 0x00700a00)
+		if (gpm453x_mount_active && m_r[14] == m_firmware->base_main_wait_lr && m_r[0] == 0x00700a00)
 		{
 			m_r[0] = 1;
 			m_r[15] = m_r[14] & ~1u;
 			return true;
 		}
-		if (gpm453x_mount_active && m_r[14] == 0x00033cad && m_r[2] == 0xffffffff)
+		if (gpm453x_mount_active && m_r[14] == m_firmware->sd_mutex_lr && m_r[2] == 0xffffffff)
 		{
 			// The SD layer's statically-created mutex is initially empty in this
 			// bootstrap environment even though it has no owner.
@@ -1949,9 +2013,10 @@ bool armm_cpu_device::pc_trap()
 			// The GPM453x SPU callback at 0x1df24 normally marks boot-audio
 			// playback ready and advances its completion counter.  Until the SPU
 			// is modelled, complete that asynchronous operation when Base_Main
-			// reaches its first wait loop.
-			trap_write_dword(0x00142b7c, 1);
-			trap_write_dword(0x00142b94, 11);
+			// reaches its first wait loop.  The callback counts through three
+			// stages and Base_Main waits for each in turn, so report the last.
+			trap_write_dword(m_firmware->audio_ready, 3);
+			trap_write_dword(m_firmware->audio_count, 11);
 		}
 		break;
 
@@ -2055,6 +2120,29 @@ void armm_cpu_device::execute_run()
     execute_run_interpreted();
 }
 
+void armm_cpu_device::sleep_until_event()
+{
+    // No instruction or memory access occurs during WFI. Advance to
+    // the next possible wake event, bounded by the scheduler slice
+    // so device timers and external IRQs still run at the same time.
+    int cycles = 1;
+    if (highest_priority_pending() == 0)
+    {
+        cycles = m_icount;
+        if ((m_systick_ctrl & 3) == 3 && (m_systick_val || m_systick_load))
+        {
+            uint64_t edges = m_systick_val ? m_systick_val : uint64_t(m_systick_load) + 1;
+            if (!(m_systick_ctrl & 4))
+                edges = edges * m_systick_ext_div - m_systick_frac;
+            cycles = int(std::min<uint64_t>(cycles, edges));
+        }
+    }
+    systick_tick(cycles);
+    if (highest_priority_pending() != 0)
+        m_sleeping = false;
+    m_icount -= cycles;
+}
+
 void armm_cpu_device::execute_run_interpreted()
 {
     while (m_icount > 0)
@@ -2063,25 +2151,7 @@ void armm_cpu_device::execute_run_interpreted()
 
         if (m_sleeping)
         {
-            // No instruction or memory access occurs during WFI. Advance to
-            // the next possible wake event, bounded by the scheduler slice
-            // so device timers and external IRQs still run at the same time.
-            int cycles = 1;
-            if (highest_priority_pending() == 0)
-            {
-                cycles = m_icount;
-                if ((m_systick_ctrl & 3) == 3 && (m_systick_val || m_systick_load))
-                {
-                    uint64_t edges = m_systick_val ? m_systick_val : uint64_t(m_systick_load) + 1;
-                    if (!(m_systick_ctrl & 4))
-                        edges = edges * m_systick_ext_div - m_systick_frac;
-                    cycles = int(std::min<uint64_t>(cycles, edges));
-                }
-            }
-            systick_tick(cycles);
-            if (highest_priority_pending() != 0)
-                m_sleeping = false;
-            m_icount -= cycles;
+            sleep_until_event();
             continue;
         }
 

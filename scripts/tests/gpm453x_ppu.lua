@@ -60,19 +60,19 @@ emu.register_frame_done(function()
   go(); eq(pixel(0, 0), 0xf800, 'palette DMA preserves sprite table')
 
   -- Centre origin: sprite X 0 maps to column 359 (fb_width/2 - 1) and sprite
-  -- Y 0 to line 261, so an 8x8 sprite at (-2, 3) lands at (353, 254).
+  -- Y 0 to line 256, so an 8x8 sprite at (-2, 3) lands at (353, 249).
   clear(); sprite(-2, 3, 0, 0x90); reg(0x108, 0x40111); go()
-  eq(pixel(353, 254), 0xf800, 'signed center coordinates')
-  eq(pixel(352, 254), 0xffff, 'center clipping boundary')
+  eq(pixel(353, 249), 0xf800, 'signed center coordinates')
+  eq(pixel(352, 249), 0xffff, 'center clipping boundary')
 
   -- The origin must let content reach the first column and the last active
   -- line; getting either wrong left an uncovered edge on the title screen.
-  clear(); sprite(-355, -140, 0, 0x90); reg(0x108, 0x40111); go()
+  clear(); sprite(-355, -145, 0, 0x90); reg(0x108, 0x40111); go()
   eq(pixel(0, 397), 0xf800, 'left column reachable')
   eq(pixel(0, 404), 0xf800, 'last active line reachable')
 
   -- ...and must clip at the active height rather than the padded allocation.
-  clear(); sprite(-355, -148, 0, 0x90); reg(0x108, 0x40111); go()
+  clear(); sprite(-355, -153, 0, 0x90); reg(0x108, 0x40111); go()
   eq(pixel(0, 404), 0xffff, 'clipped below active area')
 
   clear(); sprite(0, 0, 0, 0x90); reg(0x108, 0x140113)
@@ -89,9 +89,37 @@ emu.register_frame_done(function()
   eq(pixel(1, 0), 0x7bff, 'RGBA alpha blend')
   eq(pixel(2, 0), 0xffff, 'zero alpha preserves background')
 
+  -- Palette field 11 is ARGB4444; 0x0fff is transparent white.
+  clear(); sprite(0, 0, 0xb03); reg(0x1f8, 8)
+  for i = 0, 31 do m:write_u32(source + i * 4, 0x0fff0fff) end
+  m:write_u32(source, 0x800fff00) -- texel 0 opaque red, texel 1 blue at 8/15
+  go()
+  eq(pixel(0, 0), 0xf800, 'ARGB4444 channel order')
+  eq(pixel(1, 0), 0x73bf, 'ARGB4444 alpha blend')
+  eq(pixel(2, 0), 0xffff, 'ARGB4444 zero alpha')
+
+  -- Zoom code 36 doubles a sprite and 16 halves it.
+  for i = 0, 31 do m:write_u32(source + i * 4, 0xff00ff00) end
+  clear(); sprite(0, 0, 0xb03); reg(0x1f8, 8); reg(0x108, 0x40193)
+  m:write_u16(ppu + 0x2004, 36 << 10); go()
+  eq(pixel(15, 15), 0xf800, 'zoom in extent')
+  eq(pixel(16, 15), 0xffff, 'zoom in right edge')
+  clear(); sprite(0, 0, 0xb03); reg(0x1f8, 8); reg(0x108, 0x40193)
+  m:write_u16(ppu + 0x2004, 16 << 10); go()
+  eq(pixel(3, 3), 0xf800, 'zoom out extent')
+  eq(pixel(4, 3), 0xffff, 'zoom out right edge')
+
+  -- Blend level (attribute 1 bits 8-13) is the sprite's opacity.
+  clear(); sprite(0, 0, 0x4b03, 0x10); reg(0x1f8, 8); reg(0x108, 0x40117); go()
+  eq(pixel(0, 0), 0xffff, 'blend level 0')
+  clear(); sprite(0, 0, 0x4b03, 0x3f10); reg(0x1f8, 8); reg(0x108, 0x40117); go()
+  eq(pixel(0, 0), 0xf800, 'blend level 63')
+  reg(0x108, 0x40113)
+
   -- Packed YUV type 0 is Y0,U,Y1,V in DDR.  Neutral black and white
   -- are exact endpoints, avoiding color-conversion rounding assumptions.
-  reg(0x1fc, 0x581)
+  clear(); sprite(0, 0, 0x503); reg(0x1f8, 8); reg(0x1fc, 0x581)
+  m:write_u32(source + 8, 0xffffff00); m:write_u32(source + 12, 0xffffff00)
   for i = 0, 720 * 408 - 1, 2 do m:write_u32(fb + i * 2, 0x80008000) end
   m:write_u32(source, 0xffffffff); m:write_u32(source + 4, 0xffffffff)
   go()

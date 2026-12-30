@@ -50,7 +50,8 @@ fi
 
 # make does not track compiler-flag changes caused by DYNARMIC_ROOT.  Ensure
 # the optional backend is rebuilt when the caller runs the printed command.
-touch "$repo_root/src/devices/cpu/armcortex/armmdynarmic.cpp"
+# armm.cpp chooses the default back end, so it has to be rebuilt as well.
+touch "$repo_root/src/devices/cpu/armcortex/armmdynarmic.cpp" "$repo_root/src/devices/cpu/armcortex/armm.cpp"
 
 printf 'Dynarmic ready. Build MAME with:\n  DYNARMIC_ROOT=%q make REGENIE=1 SUBTARGET=tvgames SOURCES=src/mame/tvgames/generalplus_gpm453x_nand.cpp -j%s\n' \
 	"$install_dir" "$(nproc)"
