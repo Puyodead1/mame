@@ -104,7 +104,7 @@ public:
 
     void set_vtor(uint32_t vtor) { m_vtor = vtor & 0xffffff80U; }
     // Selects the firmware build whose addresses pc_trap() should use.
-    enum class gpm453x_firmware : uint8_t { LEAPLAND_UK, LEAPLAND_US };
+    enum class gpm453x_firmware : uint8_t { LEAPLAND_UK, LEAPLAND_US, PAWP_UK };
     void set_gpm453x_firmware(gpm453x_firmware firmware);
     void gpm453x_vblank() { m_gpm453x_vblank = true; }
     void set_debug_tx_address(uint32_t address) { m_debug_tx_address = address & ~1U; }
@@ -567,12 +567,15 @@ private:
 		uint32_t sd_mutex_lr;
 		uint32_t audio_ready;
 		uint32_t audio_count;
+		uint32_t hand_off;              // where the final wait loop continues
 		char const *fs_root;
 		char const *fs_overlay;
 	};
 	static const trap_remap s_us_traps[];
 	static const firmware_info s_firmware_uk;
 	static const firmware_info s_firmware_us;
+	static const trap_remap s_pawp_traps[];
+	static const firmware_info s_firmware_pawp;
 	firmware_info const *m_firmware = &s_firmware_uk;
 
 	// returns 0 (the vector table, never a trap) if pc is not intercepted

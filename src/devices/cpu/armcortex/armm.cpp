@@ -970,7 +970,7 @@ const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_uk =
 	nullptr, 0,
 	0x0013d650, 0x0048d988, 0x0048d9c4, 0x0045eafc, 0x0002c800,
 	0x00002eb5, 0x0001ed8f, 0x00033cad, 0x00142b7c, 0x00142b94,
-	"leapland_fs", "/tmp/leapland-fs-overlay"
+	0x00300000, "leapland_fs", "/tmp/leapland-fs-overlay"
 };
 
 const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_us =
@@ -978,12 +978,41 @@ const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_us =
 	s_us_traps, unsigned(std::size(s_us_traps)),
 	0x0013ecd4, 0x0048dcc8, 0x0048dd04, 0x0045ee3c, 0x0002ce5c,
 	0x00003729, 0x0001f3eb, 0x00034309, 0x001441fc, 0x00144214,
-	"leaplandu_fs", "/tmp/leaplandu-fs-overlay"
+	0x00300000, "leaplandu_fs", "/tmp/leaplandu-fs-overlay"
+};
+
+// PAW Patrol (Feb 4 2021) shares LeapLand's resident code.  Its FAPP region is
+// overlaid by a different program for each mini game, so only resident-code
+// traps are safe here; the LeapLand FAPP ones are nearly all logging anyway.
+// Base_Main has three copies of the final wait loop, selected by region code; all
+// of them time out to 0x1f43c.  That enters the firmware's own application loader,
+// which reads fapp.bin or the queued mini game from the file system and runs it.
+const armm_cpu_device::trap_remap armm_cpu_device::s_pawp_traps[] =
+{
+	{ 0x000049d0, 0x00003aa0 }, { 0x0000739c, 0x000063e4 }, { 0x00007404, 0x0000644c },
+	{ 0x00007440, 0x00006488 }, { 0x00007460, 0x000064a8 }, { 0x000074b0, 0x000064f8 },
+	{ 0x000074dc, 0x00006524 }, { 0x00007544, 0x0000658c }, { 0x0000761c, 0x00006664 },
+	{ 0x0000b2cc, 0x0000a31c }, { 0x0001e06c, 0x0001d124 }, { 0x0001f316, 0x0001e310 },
+	{ 0x0001f424, 0x0001e3ec }, { 0x0001f594, 0x0001e3ec }, { 0x0001f630, 0x0001e3ec },
+	{ 0x000228d0, 0x000216dc }, { 0x00024270, 0x0002307c }, { 0x00047950, 0x00046db0 },
+};
+
+const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_pawp =
+{
+	s_pawp_traps, unsigned(std::size(s_pawp_traps)),
+	0x0016fdc0, 0, 0, 0, 0x0002d9f4, // the zeroes are used by FAPP traps only
+	0x00003e0d, 0x0001ff83, 0x00034ea1, 0x0017533c, 0x00175354,
+	0x0001f43c, "leappawp_fs", "/tmp/leappawp-fs-overlay"
 };
 
 void armm_cpu_device::set_gpm453x_firmware(gpm453x_firmware firmware)
 {
-	m_firmware = (firmware == gpm453x_firmware::LEAPLAND_US) ? &s_firmware_us : &s_firmware_uk;
+	switch (firmware)
+	{
+	case gpm453x_firmware::LEAPLAND_UK: m_firmware = &s_firmware_uk; break;
+	case gpm453x_firmware::LEAPLAND_US: m_firmware = &s_firmware_us; break;
+	case gpm453x_firmware::PAWP_UK:     m_firmware = &s_firmware_pawp; break;
+	}
 }
 
 // Returns true if the trap fully handled this PC and the instruction at it
@@ -1203,8 +1232,8 @@ bool armm_cpu_device::pc_trap()
 				std::string const overlay = configured_overlay ? configured_overlay : m_firmware->fs_overlay;
 				std::string const overlay_path = overlay + "/" + relative;
 				std::string const source_path = root + "/" + relative;
-				std::string const host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
 				std::error_code ec;
+				std::string const host_path = (save_drive || std::filesystem::exists(overlay_path, ec)) ? overlay_path : source_path;
 				uintmax_t const size = std::filesystem::file_size(host_path, ec);
 				static unsigned hits = 0;
 				if (hits++ < 4096)
@@ -1704,6 +1733,41 @@ bool armm_cpu_device::pc_trap()
 		}
 		break;
 
+	case 0x0001d124:
+		// The application loader's "read this program to 0x300000".  It uses the
+		// low-level file calls, which need the flash translation layer, so take the
+		// program from the extracted file system instead.  Only reached on PAW Patrol:
+		// LeapLand's single program is entered directly by the hand-off below.
+		if (gpm453x_mount_active)
+		{
+			std::string guest_path;
+			for (unsigned i = 0; i < 512; i++)
+			{
+				char const ch = char(m_program->read_byte(m_r[0] + i));
+				if (!ch)
+					break;
+				guest_path.push_back(ch == '\\' ? '/' : ch);
+			}
+			m_r[0] = 0;
+			if (guest_path.size() > 3 && (guest_path[0] == 'A' || guest_path[0] == 'a') && guest_path[1] == ':')
+			{
+				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
+				std::string const host_path = std::string(configured_root ? configured_root : m_firmware->fs_root) + "/" + guest_path.substr(std::min(guest_path.find_first_not_of('/', 2), guest_path.size()));
+				if (FILE *const file = std::fopen(host_path.c_str(), "rb"))
+				{
+					uint32_t length = 0;
+					for (int ch; length < 0x400000 && (ch = std::fgetc(file)) != EOF; length++)
+						trap_write_byte(0x00300000 + length, uint8_t(ch));
+					std::fclose(file);
+					m_r[0] = length ? 1 : 0;
+				}
+			}
+			osd_printf_info("FAPP load application path=%s ok=%u\n", guest_path, m_r[0]);
+			m_r[15] = m_r[14] & ~1u;
+			return true;
+		}
+		break;
+
 	case 0x000063e4:
 		if (gpm453x_mount_active)
 		{
@@ -1743,6 +1807,7 @@ bool armm_cpu_device::pc_trap()
 					case 7: host_mode = "a+b"; break;
 				}
 				std::string host_path;
+				std::error_code path_error; // an unusable path just fails to open
 				FILE *file = nullptr;
 				bool pkgz_subentry = false;
 				if (host_mode)
@@ -1751,12 +1816,12 @@ bool armm_cpu_device::pc_trap()
 					{
 						// B: is writable profile data and exists only in the overlay.  A:
 						// falls back to the extracted read-only assets when not overridden.
-						host_path = (save_drive || std::filesystem::exists(overlay_path)) ? overlay_path : source_path;
+						host_path = (save_drive || std::filesystem::exists(overlay_path, path_error)) ? overlay_path : source_path;
 					}
 					else
 					{
 						host_path = overlay_path;
-						std::filesystem::create_directories(std::filesystem::path(host_path).parent_path());
+						std::filesystem::create_directories(std::filesystem::path(host_path).parent_path(), path_error);
 					}
 					file = std::fopen(host_path.c_str(), host_mode);
 					if (!file && guest_mode == 3)
@@ -2026,7 +2091,7 @@ bool armm_cpu_device::pc_trap()
 			// Native NAND/partition/file setup is complete.  The undumped boot
 			// environment would hand off to the FAPP overlay after its boot-audio
 			// sequence; enter the preloaded image instead of the recovery delay.
-			m_r[15] = 0x00300000;
+			m_r[15] = m_firmware->hand_off;
 			return true;
 		}
 		break;

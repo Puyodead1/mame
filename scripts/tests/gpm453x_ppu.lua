@@ -98,6 +98,24 @@ emu.register_frame_done(function()
   eq(pixel(1, 0), 0x73bf, 'ARGB4444 alpha blend')
   eq(pixel(2, 0), 0xffff, 'ARGB4444 zero alpha')
 
+  -- Palette field 7 is packed YUV (Y0,U,Y1,V); neutral chroma gives grey.
+  clear(); sprite(0, 0, 0x703)
+  m:write_u32(source, 0x80008000 | 0xff) -- white, black
+  go()
+  eq(pixel(0, 0), 0xffff, 'YUV sprite first pixel')
+  eq(pixel(1, 0), 0x0000, 'YUV sprite second pixel')
+
+  -- Palette field 15 is an 8-bit index with a 6-bit opacity above it.
+  clear(); sprite(0, 0, 0xf03)
+  reg(0xe8, 0x10); m:write_u32(ppu + 0x1004, 0x7c00) -- bank 0 entry 1: red
+  for i = 0, 31 do m:write_u32(source + i * 4, 0x40014001) end
+  m:write_u32(source, 0x60013f01) -- solid, then 32/63
+  go()
+  eq(pixel(0, 0), 0xf800, 'indexed alpha solid')
+  eq(pixel(1, 0) >> 11, 31, 'indexed alpha blend keeps red')
+  assert((pixel(1, 0) & 0x1f) > 12 and (pixel(1, 0) & 0x1f) < 18, 'indexed alpha blend level')
+  eq(pixel(2, 0), 0xffff, 'indexed alpha clear')
+
   -- Zoom code 36 doubles a sprite and 16 halves it.
   for i = 0, 31 do m:write_u32(source + i * 4, 0xff00ff00) end
   clear(); sprite(0, 0, 0xb03); reg(0x1f8, 8); reg(0x108, 0x40193)

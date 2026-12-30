@@ -1,5 +1,5 @@
 -- End-to-end RF joypad regression test.
--- Run with: ./tvgames leapland (or leaplandu) -video none -sound none -nothrottle
+-- Run with: ./tvgames leapland (or leaplandu, leappawp) -video none -sound none -nothrottle
 --   -seconds_to_run 10 -autoboot_delay 0
 --   -autoboot_script scripts/tests/gpm453x_rf.lua
 local cpu = manager.machine.devices[':maincpu']
@@ -11,6 +11,7 @@ local button = nil
 local addr = ({
  leapland  = { state = 0x14272c, pad = 0x142584, mask = 0x142730 },
  leaplandu = { state = 0x143c24, pad = 0x143c0c, mask = 0x143c28 },
+ leappawp  = { state = 0x174d54, pad = 0x174d58, mask = 0x174d5c },
 })[emu.romname()]
 
 for _, field in pairs(joy.fields) do

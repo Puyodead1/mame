@@ -97,6 +97,7 @@ public:
 
 	void init_gpm453x();
 	void init_leaplandu();
+	void init_leappawp();
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -149,6 +150,7 @@ private:
 	void     extint_w(uint32_t data);
 	TIMER_CALLBACK_MEMBER(rf_packet_tick);
 	void nand_init(int blocksize, int blocksize_stripped);
+	void nand_correct_2k(uint32_t start, uint32_t length);
 	void bootstrap();
 
 	// NAND controller registers (0xD0900140-0xD090015F)
@@ -168,21 +170,25 @@ private:
 	// Addresses that depend on the firmware build
 	struct firmware_layout
 	{
+		uint32_t runtime_src;       // offset in the data-only NAND image
 		uint32_t runtime_size;
 		uint32_t fapp_src;          // offset in the data-only NAND image
-		uint32_t fapp_size;
+		uint32_t fapp_size;         // 0 if the firmware loads it itself
 		uint32_t bch_ok;            // BCH status getter
 		uint32_t nand_lock;
 		uint32_t framebuffer_table;
 		uint32_t current_buffer_index;
+		uint8_t rf_cs_port;         // which m_rf_gpio register selects the RF module
+		uint8_t rf_cs_bit;
 	};
-	static constexpr firmware_layout LAYOUT_UK = { 0x12a600, 0x7d90000, 0x15996c, 0x2fbf8, 0x2731c, 0x13d6a0, 0x13d608 };
-	static constexpr firmware_layout LAYOUT_US = { 0x12be00, 0x7bc7000, 0x159cac, 0x30254, 0x27978, 0x13ed24, 0x13ec8c };
+	static constexpr firmware_layout LAYOUT_UK = { 0x5c0200, 0x12a600, 0x7d90000, 0x15996c, 0x2fbf8, 0x2731c, 0x13d6a0, 0x13d608, 0, 8 };
+	static constexpr firmware_layout LAYOUT_US = { 0x5c0200, 0x12be00, 0x7bc7000, 0x159cac, 0x30254, 0x27978, 0x13ed24, 0x13ec8c, 0, 8 };
+	static constexpr firmware_layout LAYOUT_PAWP = { 0x2e0200, 0x15ce00, 0, 0, 0x30dec, 0x28510, 0x16fe10, 0x16fd78, 1, 10 };
 	firmware_layout const *m_layout = &LAYOUT_UK;
 	uint8_t *m_ram = nullptr;
 
-	// Raw NAND image (main + spare interleaved, 0x1100 bytes per page)
-	static constexpr uint32_t NAND_RAW_PAGE = 0x1100;
+	// Raw NAND image (main + spare interleaved)
+	uint32_t m_nand_raw_page = 0x1100;
 	uint8_t *m_nandrom      = nullptr;
 	uint32_t m_nandrom_size = 0;
 	uint8_t  m_nand_id[6]   = { 0x98, 0xdc, 0x90, 0x26, 0x76, 0x16 }; // Toshiba TC58NVG2S0H
@@ -219,8 +225,8 @@ private:
 	// SPI1 (0xC00A0000) — the RF joypad module.  Register accesses are 3 bytes,
 	// full-duplex interleaved: register | read bit, then a 16-bit value.  GPIO
 	// 0xC0000044 bit 8 is the module's chip select and delimits transactions.
-	void     rf_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask);
-	uint32_t m_rf_gpio     = 0;
+	template <unsigned Port> void rf_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_rf_gpio[2]  = { }; // 0xC0000044, 0xC0000064
 	uint8_t  m_rf_regs[0x80][2] = { };
 	uint8_t  m_spi1_cmd    = 0; // first TX byte of the transaction
 	int      m_spi1_tx_pos = 0; // bytes sent since chip select
@@ -274,14 +280,16 @@ void generalplus_gpm453x_game_state::arm_map(address_map &map)
 	map(0x1FFE001C, 0x1FFE001F).rw(FUNC(generalplus_gpm453x_game_state::dma_len_r),     FUNC(generalplus_gpm453x_game_state::dma_len_w));
 	map(0x1FFE0020, 0x1FFE0023).rw(FUNC(generalplus_gpm453x_game_state::dma_trigger_r), FUNC(generalplus_gpm453x_game_state::dma_trigger_w));
 	map(0xC0000000, 0xCFFFFFFF).noprw(); // GPM4 peripherals (GPIO/Timer/UART/NAND/SPU/etc.)
-	map(0xC0000044, 0xC0000047).lr32(NAME([this]() { return m_rf_gpio; })).w(FUNC(generalplus_gpm453x_game_state::rf_gpio_w)); // GPIO — RF module chip select (bit 8), reset (bit 7)
+	map(0xC0000044, 0xC0000047).lr32(NAME([this]() { return m_rf_gpio[0]; })).w(FUNC(generalplus_gpm453x_game_state::rf_gpio_w<0>)); // GPIO — LeapLand RF module chip select (bit 8), reset (bit 7)
+	map(0xC0000064, 0xC0000067).lr32(NAME([this]() { return m_rf_gpio[1]; })).w(FUNC(generalplus_gpm453x_game_state::rf_gpio_w<1>)); // GPIO — PAW Patrol RF module chip select (bit 10), reset (bit 15)
 	// GPIO data 0xC0000060: bit7 = HDMI hot-plug detect (Base_Main init blinks
 	// forever until set), bit0 = NAND busy line (must read clear), bit9 = RF
 	// module packet-ready (LibJoypad_RfControlTask's sub_1AAD8 gates every
 	// receive on it; with it clear the link state machine can never advance
 	// past its probe state).  The pad transmits continuously, so a packet is
 	// always available -- the guest task's own 10ms loop delay paces polling.
-	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x280; })).nopw();
+	// PAW Patrol has packet-ready on bit 14 instead.
+	map(0xC0000060, 0xC0000063).lr32(NAME([]() { return 0x4280; })).nopw();
 	map(0xC0000020, 0xC000002F).rw(FUNC(generalplus_gpm453x_game_state::ddc_gpio_r), FUNC(generalplus_gpm453x_game_state::ddc_gpio_w)); // GPIO — HDMI DDC
 	// R_SYSMONI_CTRL bit 1 gates the resident firmware's debug-print path.
 	map(0xC0000140, 0xC0000143).lr32(NAME([]() { return 0x02; })).nopw();
@@ -439,11 +447,12 @@ void generalplus_gpm453x_game_state::spi1_w(offs_t offset, uint32_t data)
 	}
 }
 
+template <unsigned Port>
 void generalplus_gpm453x_game_state::rf_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
-	uint32_t const old = m_rf_gpio;
-	COMBINE_DATA(&m_rf_gpio);
-	if (BIT(old & ~m_rf_gpio, 8))
+	uint32_t const old = m_rf_gpio[Port];
+	COMBINE_DATA(&m_rf_gpio[Port]);
+	if (Port == m_layout->rf_cs_port && BIT(old & ~m_rf_gpio[Port], m_layout->rf_cs_bit))
 	{
 		// selected: start a new transaction
 		m_spi1_tx_pos = m_spi1_rx_pos = 0;
@@ -452,13 +461,14 @@ void generalplus_gpm453x_game_state::rf_gpio_w(offs_t offset, uint32_t data, uin
 }
 
 // The firmware bit-bangs the HDMI port's DDC channel: bit 4 is SCL, bit 5 is SDA.
+// PAW Patrol polls bit 8 for a connected display before it starts.
 uint32_t generalplus_gpm453x_game_state::ddc_gpio_r(offs_t offset)
 {
 	if (offset != 0)
 		return m_ddc_gpio[offset];
 
 	uint32_t const released = ~m_ddc_gpio[2] | m_ddc_gpio[1]; // pulled up when not driven low
-	return (released & 0x10) | ((BIT(released, 5) & m_ddc_sda) << 5);
+	return 0x100 | (released & 0x10) | ((BIT(released, 5) & m_ddc_sda) << 5);
 }
 
 void generalplus_gpm453x_game_state::ddc_gpio_w(offs_t offset, uint32_t data, uint32_t mem_mask)
@@ -526,7 +536,7 @@ uint32_t generalplus_gpm453x_game_state::nand_r(offs_t offset)
 					return 0xe0; // ready | cache ready | not write-protected, pass
 				case NF_FIFO_DATA:
 				{
-					uint32_t idx = m_nand_page * NAND_RAW_PAGE + m_nand_pos;
+					uint32_t idx = m_nand_page * m_nand_raw_page + m_nand_pos;
 					m_nand_pos++;
 					return (m_nand_armed && idx < m_nandrom_size) ? m_nandrom[idx] : 0xffu;
 				}
@@ -616,7 +626,7 @@ void generalplus_gpm453x_game_state::nand_dma_w(offs_t offset, uint32_t data)
 				if (!(data & 2)) // NAND→RAM
 				{
 					address_space &mem = m_maincpu->space(AS_PROGRAM);
-					uint32_t src = m_nand_page * NAND_RAW_PAGE + m_nand_pos;
+					uint32_t src = m_nand_page * m_nand_raw_page + m_nand_pos;
 					static int dma_count = 0;
 					if (dma_count++ < 32)
 						osd_printf_info("NAND-DMA[%d] pc=%08x page=%05x pos=%04x dest=%08x size=%04x src_off=%08x first4=%02x%02x%02x%02x\n",
@@ -1110,7 +1120,13 @@ void generalplus_gpm453x_game_state::ppu_composite()
 				return (((color & 0xf000) << 12) | ((color & 0x0f00) << 8) | ((color & 0x00f0) << 4) | (color & 0x000f)) * 0x11;
 			});
 		}
-		else if (depth16)
+		else if (depth16 && palette_sel == 7)
+		{
+			// Opaque packed YUV, stored as Y0,U,Y1,V like the framebuffer.
+			// Inferred from PAW Patrol's backgrounds.
+			draw([&] (uint32_t n) -> uint32_t { return ppu_yuv_pixel(ppu_ram_read32(pixel_addr + (n & ~1U) * 2), n & 1, 0); });
+		}
+		else if (depth16 && palette_sel != 15)
 		{
 			uint32_t const transparent = m_ppu_regs[0x1f4 / 4];
 			bool const keyed = (transparent & (1u << 24)) != 0;
@@ -1130,7 +1146,7 @@ void generalplus_gpm453x_game_state::ppu_composite()
 			static constexpr unsigned INDEX_COUNT[4] = { 4, 16, 64, 256 };
 			uint32_t const index_base = color_depth < 2 ? palette_sel << 4 : 0;
 			uint32_t colors[256];
-			for (unsigned n = 0; n < INDEX_COUNT[color_depth]; n++)
+			for (unsigned n = 0; n < INDEX_COUNT[color_depth]; n++) // field 15 has 8-bit indices too
 			{
 				uint32_t const pal_off = (palette_bank_base + (index_base | n) * 4) & 0x3fff;
 				uint16_t const color = m_ppu_palette[pal_off] | (m_ppu_palette[pal_off + 1] << 8);
@@ -1153,6 +1169,19 @@ void generalplus_gpm453x_game_state::ppu_composite()
 					});
 					break;
 				default: // 8bpp
+					if (depth16)
+					{
+						// The SDK's "8+6 blending": index, then a 6-bit opacity.  Bit 14
+						// is set on every texel that is not solid.  Inferred from PAW
+						// Patrol's characters (0x3f solid, 0x40 clear, 0x41-0x7f edges).
+						draw([&] (uint32_t n) -> uint32_t
+						{
+							uint32_t const texel = ppu_ram_read16(pixel_addr + n * 2);
+							uint32_t const color = colors[texel & 0xff];
+							return color ? (color & 0x00ffffff) | (((texel >> 8 & 0x3f) * 255 / 63) << 24) : 0;
+						});
+						break;
+					}
 					draw([&] (uint32_t n) { return colors[ppu_ram_read8(pixel_addr + n)]; });
 					break;
 			}
@@ -1358,7 +1387,7 @@ void generalplus_gpm453x_game_state::bootstrap()
 
 	// Load runtime directly to 0x00000000 (skipping bootloader — it needs NAND controller)
 	// APP partition 0 payload at 0x5C0200 in stripped NAND, 0x953 sectors * 512 = 0x12A600 bytes (UK)
-	const int runtime_src  = 0x5C0200;
+	const int runtime_src  = m_layout->runtime_src;
 	const int runtime_size = m_layout->runtime_size;
 	if ((int)m_strippedrom.size() >= runtime_src + runtime_size)
 	{
@@ -1442,10 +1471,12 @@ void generalplus_gpm453x_game_state::nand_init(int blocksize, int blocksize_stri
 	m_nandrom_size = size;
 	if (size <= 0x11000000) // 2Gbit part (leappawp): TC58NVG1S3H ID
 	{
+		// TODO: the remaining ID bytes describe the 4Gbit part's geometry
 		m_nand_id[1] = 0xda;
 		m_nand_id[3] = 0x15;
 	}
 
+	m_nand_raw_page = blocksize;
 	int numblocks = size / blocksize;
 
 	m_strippedrom.resize(numblocks * blocksize_stripped);
@@ -1487,6 +1518,85 @@ void generalplus_gpm453x_game_state::init_leaplandu()
 	m_maincpu->set_debug_tx_address(0x000053fc);
 }
 
+// Correct single and double bit errors in a range of a 2048+128 byte page dump.
+// Each page holds four 515-byte segments (data, then 12 metadata bytes), each with
+// a 13-byte BCH-8 block over GF(2^13); the blocks are stored in reverse order.
+// The field and the constant offset (applied here to the syndromes) were recovered
+// from the dump, in which no segment has more than two errors.
+void generalplus_gpm453x_game_state::nand_correct_2k(uint32_t start, uint32_t length)
+{
+	static constexpr unsigned ORDER = 8191, DATA_BITS = 515 * 8, CODE_BITS = DATA_BITS + 13 * 8;
+	static constexpr uint16_t OFFSETS[8] = { 0x128f, 0x1d66, 0x08d1, 0x1113, 0x098c, 0x0545, 0x1879, 0x1454 };
+	std::vector<uint16_t> power(ORDER), log(ORDER + 1);
+	for (unsigned i = 0, x = 1; i < ORDER; i++)
+	{
+		power[i] = x;
+		log[x] = i;
+		x <<= 1;
+		if (x & 0x2000)
+			x ^= 0x25af;
+	}
+
+	unsigned corrected = 0, failed = 0;
+	for (uint32_t page = start / 2048; page <= (start + length - 1) / 2048; page++)
+		for (unsigned segment = 0; segment < 4; segment++)
+		{
+			uint8_t *const data = &m_nandrom[page * 2176 + segment * 515];
+			uint8_t *const parity = &m_nandrom[page * 2176 + 2060 + (3 - segment) * 13];
+			auto const byte_at = [&] (unsigned n) -> uint8_t & { return n < 515 ? data[n] : parity[n - 515]; };
+			auto const syndrome = [&] (unsigned odd)
+			{
+				unsigned sum = OFFSETS[odd];
+				for (unsigned n = 0; n < CODE_BITS; n++)
+					if (BIT(byte_at(n / 8), n % 8))
+						sum ^= power[(odd * 2 + 1) * (CODE_BITS - 1 - n) % ORDER];
+				return sum;
+			};
+			unsigned const s1 = syndrome(0), s3 = syndrome(1);
+			if (!s1 && !s3)
+				continue;
+
+			// find powers a (and b) of the generator with a+b = s1, a^3+b^3 = s3
+			auto const cube = [&] (unsigned x) { return x ? power[log[x] * 3 % ORDER] : 0; };
+			bool fixed = false;
+			if (s1 && cube(s1) == s3 && log[s1] < CODE_BITS)
+			{
+				unsigned const n = CODE_BITS - 1 - log[s1];
+				byte_at(n / 8) ^= 1 << (n % 8);
+				fixed = true;
+				corrected++;
+			}
+			for (unsigned i = 0; i < CODE_BITS && !fixed; i++)
+			{
+				unsigned const other = s1 ^ power[i];
+				if (!other || log[other] >= CODE_BITS || (cube(power[i]) ^ cube(other)) != s3)
+					continue;
+				for (unsigned position : { i, unsigned(log[other]) })
+				{
+					unsigned const n = CODE_BITS - 1 - position;
+					byte_at(n / 8) ^= 1 << (n % 8);
+				}
+				fixed = true;
+				corrected += 2;
+			}
+			for (unsigned odd = 2; odd < 8 && fixed; odd++)
+				fixed = !syndrome(odd);
+			if (!fixed)
+				failed++;
+		}
+	osd_printf_info("NAND-ECC %08x-%08x: %u bits corrected, %u segments failed\n", start, start + length - 1, corrected, failed);
+}
+
+void generalplus_gpm453x_game_state::init_leappawp()
+{
+	m_layout = &LAYOUT_PAWP;
+	m_nandrom = memregion("nand")->base();
+	nand_correct_2k(m_layout->runtime_src, m_layout->runtime_size);
+	nand_init(0x880, 0x800); // 2048 data + 128 OOB per page
+	m_maincpu->set_gpm453x_firmware(armm_cpu_device::gpm453x_firmware::PAWP_UK);
+	m_maincpu->set_debug_tx_address(0x00005aec);
+}
+
 ROM_START( leapland )
 	ROM_REGION( 0x22000000, "nand", ROMREGION_ERASEFF )
 	ROM_LOAD( "tc58nvg2s0hta00_withspare.u2", 0x000000, 0x22000000, CRC(2482c26d) SHA1(2ebaacdcc9188bcf86507ebdc9cea6e13f9b9988) )
@@ -1511,4 +1621,4 @@ DEFINE_DEVICE_TYPE_PRIVATE(GPM453X_DISPLAY_EDID, device_t, gpm453x_display_edid_
 
 CONS( 2021, leapland, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "LeapLand Adventures (UK)",        MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
 CONS( 2022, leaplandu, leapland, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_leaplandu, "LeapFrog", "LeapLand Adventures (US)",       MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
-CONS( 2021, leappawp, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_gpm453x, "LeapFrog", "PAW Patrol: To the Rescue! (UK)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2021, leappawp, 0, 0, gpm453x, gpm453x, generalplus_gpm453x_game_state, init_leappawp, "LeapFrog", "PAW Patrol: To the Rescue! (UK)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
