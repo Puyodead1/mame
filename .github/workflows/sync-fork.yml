@@ -1,0 +1,41 @@
+name: Sync fork
+
+# Hourly: bring master up to date with mamedev/mame, then merge master into
+# puyodead1/main.  Both steps live in one workflow because pushes made with
+# GITHUB_TOKEN do not trigger other workflows.  Everything is done server-side
+# through the API, so the repository is never cloned.
+#
+# Nothing is ever force-pushed: a conflict fails the run and leaves the branch
+# as it was.  GITHUB_TOKEN may not change .github/workflows, so when upstream
+# edits those files the run fails and both branches need updating by hand.
+
+on:
+  schedule:
+  - cron: '37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork
+
+jobs:
+  sync:
+    if: github.repository == 'Puyodead1/mame'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - name: Sync master with upstream
+      run: |
+        gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" \
+          -f branch=master --jq '.message'
+    - name: Merge master into puyodead1/main
+      run: |
+        sha=$(gh api --method POST "repos/$GITHUB_REPOSITORY/merges" \
+          -f base=puyodead1/main -f head=master \
+          -f commit_message="Merge branch 'master' into puyodead1/main" \
+          --jq '.sha')
+        echo "${sha:-Already up to date}"
