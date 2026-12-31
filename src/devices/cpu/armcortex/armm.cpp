@@ -19,6 +19,13 @@
 #include "armm.h"
 #include "armmdasm.h"
 
+#include "emuopts.h"
+#include "fileio.h"
+
+#include "hashing.h"
+#include "path.h"
+#include "unzip.h"
+
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -1005,6 +1012,77 @@ const armm_cpu_device::firmware_info armm_cpu_device::s_firmware_pawp =
 	0x0001f43c, "leappawp_fs", "/tmp/leappawp-fs-overlay"
 };
 
+// Where the files extracted from the NAND file system are.  In order: the
+// LEAPLAND_FS_ROOT folder, a loose folder in the working directory, or the "fs/"
+// entries of the set's own ROM archive.  The latter are unpacked to a temporary
+// folder, because the bridge needs seekable files; entries already there with the
+// right checksum are kept.
+std::string const &armm_cpu_device::gpm453x_fs_root()
+{
+	if (!m_fs_root.empty())
+		return m_fs_root;
+
+	m_fs_root = m_firmware->fs_root;
+	if (char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT"))
+	{
+		m_fs_root = configured_root;
+		return m_fs_root;
+	}
+
+	std::error_code ec;
+	if (std::filesystem::is_directory(m_fs_root, ec))
+		return m_fs_root;
+
+	std::filesystem::path const cache = std::filesystem::temp_directory_path(ec) / (std::string("mame-") + m_firmware->fs_root);
+	path_iterator paths(machine().options().media_path());
+	std::string directory;
+	unsigned found = 0, failed = 0;
+	while (!found && !failed && paths.next(directory))
+	{
+		util::archive_file::ptr archive;
+		if (util::archive_file::open_zip(util::path_concat(directory, std::string(machine().system().name) + ".zip"), archive))
+			continue;
+
+		std::vector<uint8_t> data;
+		for (int entry = archive->first_file(); entry >= 0; entry = archive->next_file())
+		{
+			std::string const name = archive->current_name();
+			if (archive->current_is_directory() || name.compare(0, 3, "fs/") || name.find("..") != std::string::npos)
+				continue;
+
+			found++;
+			std::filesystem::path const target = cache / name.substr(3);
+			uint64_t const length = archive->current_uncompressed_length();
+			data.resize(length);
+			if (std::filesystem::file_size(target, ec) == length && !ec)
+			{
+				std::ifstream existing(target, std::ios::binary);
+				if (existing.read(reinterpret_cast<char *>(data.data()), length) &&
+					uint32_t(util::crc32_creator::simple(data.data(), length)) == archive->current_crc())
+					continue;
+			}
+
+			std::filesystem::create_directories(target.parent_path(), ec);
+			bool written = false;
+			if (!archive->decompress(data.data(), length))
+			{
+				std::ofstream output(target, std::ios::binary | std::ios::trunc);
+				output.write(reinterpret_cast<char const *>(data.data()), length);
+				output.close();
+				written = bool(output);
+			}
+			if (!written)
+				failed++;
+		}
+	}
+
+	if (found && !failed)
+		m_fs_root = cache.string();
+	else
+		osd_printf_error("%s: no usable extracted file system (%u files found in the ROM archive, %u failed to unpack)\n", machine().system().name, found, failed);
+	return m_fs_root;
+}
+
 void armm_cpu_device::set_gpm453x_firmware(gpm453x_firmware firmware)
 {
 	switch (firmware)
@@ -1226,8 +1304,7 @@ bool armm_cpu_device::pc_trap()
 				std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
 				while (!relative.empty() && relative.front() == '/')
 					relative.erase(relative.begin());
-				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-				std::string const root = configured_root ? configured_root : m_firmware->fs_root;
+				std::string const &root = gpm453x_fs_root();
 				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
 				std::string const overlay = configured_overlay ? configured_overlay : m_firmware->fs_overlay;
 				std::string const overlay_path = overlay + "/" + relative;
@@ -1751,8 +1828,7 @@ bool armm_cpu_device::pc_trap()
 			m_r[0] = 0;
 			if (guest_path.size() > 3 && (guest_path[0] == 'A' || guest_path[0] == 'a') && guest_path[1] == ':')
 			{
-				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-				std::string const host_path = std::string(configured_root ? configured_root : m_firmware->fs_root) + "/" + guest_path.substr(std::min(guest_path.find_first_not_of('/', 2), guest_path.size()));
+				std::string const host_path = gpm453x_fs_root() + "/" + guest_path.substr(std::min(guest_path.find_first_not_of('/', 2), guest_path.size()));
 				if (FILE *const file = std::fopen(host_path.c_str(), "rb"))
 				{
 					uint32_t length = 0;
@@ -1790,8 +1866,7 @@ bool armm_cpu_device::pc_trap()
 				std::string relative = explicit_drive ? guest_path.substr(2) : guest_path;
 				while (!relative.empty() && relative.front() == '/')
 					relative.erase(relative.begin());
-				char const *const configured_root = std::getenv("LEAPLAND_FS_ROOT");
-				std::string const root = configured_root ? configured_root : m_firmware->fs_root;
+				std::string const &root = gpm453x_fs_root();
 				char const *const configured_overlay = std::getenv("LEAPLAND_FS_OVERLAY");
 				std::string const overlay = configured_overlay ? configured_overlay : m_firmware->fs_overlay;
 				std::string const source_path = root + "/" + relative;

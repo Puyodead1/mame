@@ -20,6 +20,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 //**************************************************************************
@@ -577,6 +578,8 @@ private:
 	static const trap_remap s_pawp_traps[];
 	static const firmware_info s_firmware_pawp;
 	firmware_info const *m_firmware = &s_firmware_uk;
+	std::string m_fs_root;
+	std::string const &gpm453x_fs_root();
 
 	// returns 0 (the vector table, never a trap) if pc is not intercepted
 	uint32_t trap_id(uint32_t pc) const
